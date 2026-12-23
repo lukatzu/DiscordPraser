@@ -1,0 +1,487 @@
+"""
+Local Web Server for Discord Data Package Explorer.
+Zero external dependencies (Python standard library only).
+
+Usage:
+    python server.py
+    python server.py "C:/Users/Luka/Downloads/package.zip"
+    python server.py --port 8765 --no-browser
+"""
+
+from __future__ import annotations
+
+import argparse
+import gzip
+import html
+import json
+import mimetypes
+import os
+import re
+import sys
+import threading
+import urllib.parse
+import urllib.request
+import webbrowser
+from http import HTTPStatus
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from typing import Any
+
+from parser import DiscordPackage, find_default_packages
+
+BASE_DIR = Path(__file__).resolve().parent
+STATIC_DIR = BASE_DIR / "static"
+
+
+class AppState:
+    def __init__(self) -> None:
+        self.lock = threading.RLock()
+        self.package: DiscordPackage | None = None
+        self.loading_error: str | None = None
+
+    def load(self, path: str) -> dict[str, Any]:
+        with self.lock:
+            self.loading_error = None
+            new_pkg = DiscordPackage(path)
+            if self.package is not None:
+                self.package.close()
+            self.package = new_pkg
+            return self.package.get_summary()
+
+
+STATE = AppState()
+
+UNFURL_ALLOWED_HOSTS = {
+    "tenor.com",
+    "www.tenor.com",
+    "giphy.com",
+    "www.giphy.com",
+    "media.giphy.com",
+    "imgur.com",
+    "www.imgur.com",
+    "klipy.com",
+    "www.klipy.com",
+}
+_UNFURL_CACHE: dict[str, dict[str, Any]] = {}
+_UNFURL_LOCK = threading.Lock()
+
+
+def _unfurl_gif_url(url: str) -> dict[str, Any]:
+    """Resolve Tenor / Giphy / Imgur page URLs to direct GIF/MP4 media URLs."""
+    with _UNFURL_LOCK:
+        if url in _UNFURL_CACHE:
+            return _UNFURL_CACHE[url]
+
+    parsed = urllib.parse.urlparse(url)
+    host = (parsed.hostname or "").lower()
+    if parsed.scheme not in ("http", "https") or host not in UNFURL_ALLOWED_HOSTS:
+        return {"ok": False, "error": "Host not supported"}
+
+    result: dict[str, Any] = {"ok": False, "url": url}
+
+    # Fast path for Giphy page URLs: https://giphy.com/gifs/...-<id>
+    if "giphy.com" in host and "/gifs/" in parsed.path:
+        slug = parsed.path.rstrip("/").split("/")[-1]
+        gid = slug.split("-")[-1] if "-" in slug else slug
+        if re.fullmatch(r"[A-Za-z0-9]+", gid):
+            result = {
+                "ok": True,
+                "url": url,
+                "media_url": f"https://i.giphy.com/media/{gid}/giphy.gif",
+                "media_type": "image",
+            }
+            with _UNFURL_LOCK:
+                _UNFURL_CACHE[url] = result
+            return result
+
+    def _fetch_html(target: str, ua: str) -> str:
+        req = urllib.request.Request(
+            target,
+            headers={
+                "User-Agent": ua,
+                "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+                "Accept-Encoding": "gzip, identity",
+                "Accept-Language": "en-US,en;q=0.9",
+            },
+        )
+        with urllib.request.urlopen(req, timeout=8) as resp:
+            data = resp.read(400_000)
+            if resp.headers.get("Content-Encoding", "").lower() == "gzip":
+                try:
+                    data = gzip.decompress(data)
+                except Exception:
+                    pass
+            return data.decode("utf-8", errors="replace")
+
+    def _extract_media(raw: str) -> dict[str, Any] | None:
+        metas: dict[str, str] = {}
+        for m in re.finditer(r"<meta\s+([^>]+)>", raw, re.IGNORECASE):
+            attrs = m.group(1)
+            prop = re.search(r'(?:property|name)=["\']([^"\']+)["\']', attrs, re.IGNORECASE)
+            cont = re.search(r'content=["\']([^"\']+)["\']', attrs, re.IGNORECASE)
+            if prop and cont:
+                key = prop.group(1).lower()
+                if key not in metas:
+                    metas[key] = html.unescape(cont.group(1))
+
+        video_url = (
+            metas.get("og:video:secure_url")
+            or metas.get("og:video:url")
+            or metas.get("og:video")
+            or metas.get("twitter:player:stream")
+        )
+        image_url = (
+            metas.get("og:image:secure_url")
+            or metas.get("og:image:url")
+            or metas.get("og:image")
+            or metas.get("twitter:image")
+        )
+
+        if image_url and image_url.lower().split("?")[0].endswith((".gif", ".webp")):
+            return {"ok": True, "url": url, "media_url": image_url, "media_type": "image"}
+        if video_url and any(video_url.lower().split("?")[0].endswith(ext) for ext in (".mp4", ".webm")):
+            return {"ok": True, "url": url, "media_url": video_url, "media_type": "video"}
+
+        # Direct CDN URL fallbacks inside HTML / hydrated JSON (Tenor, Klipy, Giphy)
+        for pattern, mtype in (
+            (r"https://(?:media\d*\.tenor\.com|static\d*\.klipy\.com|media\d*\.klipy\.com)/[^\s\"'<>\\]+\.gif", "image"),
+            (r"https://(?:media\d*\.tenor\.com|static\d*\.klipy\.com|media\d*\.klipy\.com)/[^\s\"'<>\\]+\.webp", "image"),
+            (r"https://(?:media\d*\.tenor\.com|static\d*\.klipy\.com|media\d*\.klipy\.com)/[^\s\"'<>\\]+\.mp4", "video"),
+        ):
+            match = re.search(pattern, raw)
+            if match:
+                return {"ok": True, "url": url, "media_url": match.group(0), "media_type": mtype}
+
+        if image_url:
+            return {"ok": True, "url": url, "media_url": image_url, "media_type": "image"}
+        return None
+
+    user_agents = [
+        "Mozilla/5.0 (compatible; Discordbot/2.0; +https://discordapp.com)",
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36",
+    ]
+    last_err = ""
+    for ua in user_agents:
+        try:
+            raw = _fetch_html(url, ua)
+            extracted = _extract_media(raw)
+            if extracted:
+                result = extracted
+                break
+        except Exception as exc:
+            last_err = str(exc)
+
+    if not result.get("ok") and last_err:
+        result = {"ok": False, "url": url, "error": last_err}
+
+    with _UNFURL_LOCK:
+        _UNFURL_CACHE[url] = result
+    return result
+
+
+def _pick_path_dialog(mode: str = "file") -> str:
+    """Open a native file/folder picker dialog via tkinter (best-effort)."""
+    try:
+        import tkinter as tk
+        from tkinter import filedialog
+
+        root = tk.Tk()
+        root.withdraw()
+        root.attributes("-topmost", True)
+        if mode == "folder":
+            selected = filedialog.askdirectory(title="Select extracted Discord Data Package folder")
+        else:
+            selected = filedialog.askopenfilename(
+                title="Select Discord Data Package (.zip)",
+                filetypes=[("ZIP archives", "*.zip"), ("All files", "*.*")],
+            )
+        root.destroy()
+        return selected or ""
+    except Exception:
+        return ""
+
+
+class RequestHandler(BaseHTTPRequestHandler):
+    server_version = "DiscordPackageExplorer/1.0"
+
+    def log_message(self, format: str, *args: Any) -> None:
+        # Quiet logging for static assets, show API errors
+        if args and isinstance(args[0], str) and "/api/" in args[0]:
+            super().log_message(format, *args)
+
+    def _send_json(self, data: Any, status: int = 200) -> None:
+        payload = json.dumps(data, ensure_ascii=False, default=str).encode("utf-8")
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Length", str(len(payload)))
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        self.wfile.write(payload)
+
+    def _send_bytes(self, data: bytes, content_type: str, status: int = 200) -> None:
+        self.send_response(status)
+        self.send_header("Content-Type", content_type)
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
+    def _read_json_body(self) -> dict[str, Any]:
+        length = int(self.headers.get("Content-Length", "0") or "0")
+        if length <= 0:
+            return {}
+        raw = self.rfile.read(length)
+        return json.loads(raw.decode("utf-8"))
+
+    def _require_pkg(self) -> DiscordPackage | None:
+        if STATE.package is None:
+            self._send_json({"error": "No package loaded"}, status=400)
+            return None
+        return STATE.package
+
+    def do_GET(self) -> None:
+        parsed = urllib.parse.urlparse(self.path)
+        path = parsed.path
+        qs = urllib.parse.parse_qs(parsed.query)
+
+        def qget(key: str, default: str = "") -> str:
+            vals = qs.get(key)
+            return vals[0] if vals else default
+
+        def qint(key: str, default: int) -> int:
+            try:
+                return int(qget(key, str(default)))
+            except ValueError:
+                return default
+
+        if path.startswith("/api/"):
+            try:
+                self._handle_api_get(path, qget, qint)
+            except Exception as exc:
+                self._send_json({"error": str(exc)}, status=500)
+            return
+
+        # Serve static files
+        if path == "/" or path == "":
+            file_path = STATIC_DIR / "index.html"
+        else:
+            rel = path.lstrip("/")
+            file_path = (STATIC_DIR / rel).resolve()
+            if not str(file_path).startswith(str(STATIC_DIR.resolve())):
+                self.send_error(HTTPStatus.FORBIDDEN)
+                return
+
+        if not file_path.is_file():
+            self.send_error(HTTPStatus.NOT_FOUND)
+            return
+
+        mime, _ = mimetypes.guess_type(str(file_path))
+        self._send_bytes(file_path.read_bytes(), mime or "application/octet-stream")
+
+    def do_POST(self) -> None:
+        parsed = urllib.parse.urlparse(self.path)
+        if parsed.path == "/api/load":
+            try:
+                body = self._read_json_body()
+                pkg_path = (body.get("path") or "").strip().strip('"').strip("'")
+                if not pkg_path:
+                    self._send_json({"error": "Please provide a path to package.zip or extracted folder."}, status=400)
+                    return
+                summary = STATE.load(pkg_path)
+                self._send_json({"ok": True, "summary": summary})
+            except Exception as exc:
+                self._send_json({"error": str(exc)}, status=400)
+            return
+
+        self._send_json({"error": "Not found"}, status=404)
+
+    def _handle_api_get(self, path: str, qget: Any, qint: Any) -> None:
+        if path == "/api/status":
+            with STATE.lock:
+                loaded = STATE.package is not None
+                summary = STATE.package.get_summary() if loaded and STATE.package else None
+            self._send_json({
+                "loaded": loaded,
+                "summary": summary,
+                "suggestions": find_default_packages(),
+            })
+            return
+
+        if path == "/api/pick":
+            mode = qget("mode", "file")
+            selected = _pick_path_dialog(mode)
+            self._send_json({"path": selected})
+            return
+
+        if path == "/api/unfurl":
+            target_url = qget("url", "").strip()
+            if not target_url:
+                self._send_json({"ok": False, "error": "Missing url"}, status=400)
+                return
+            self._send_json(_unfurl_gif_url(target_url))
+            return
+
+        with STATE.lock:
+            pkg = self._require_pkg()
+            if pkg is None:
+                return
+
+            if path == "/api/summary":
+                self._send_json(pkg.get_summary())
+                return
+
+            if path == "/api/avatar":
+                if not pkg.avatar_relpath:
+                    self.send_error(HTTPStatus.NOT_FOUND)
+                    return
+                data = pkg.source.read_bytes(pkg.avatar_relpath)
+                mime, _ = mimetypes.guess_type(pkg.avatar_relpath)
+                self._send_bytes(data, mime or "image/png")
+                return
+
+            if path == "/api/channels":
+                channels = pkg.list_channels(
+                    kind=qget("kind", "all"),
+                    query=qget("q", ""),
+                    guild_id=qget("guild_id", ""),
+                )
+                self._send_json({"channels": channels})
+                return
+
+            if path.startswith("/api/channels/") and path.endswith("/messages"):
+                cid = urllib.parse.unquote(path[len("/api/channels/") : -len("/messages")])
+                data = pkg.get_channel_messages(
+                    channel_id=cid,
+                    offset=max(0, qint("offset", 0)),
+                    limit=min(500, max(1, qint("limit", 100))),
+                    query=qget("q", ""),
+                    has_attachments=qget("attachments", "0") in ("1", "true", "yes"),
+                    date_from=qget("from", ""),
+                    date_to=qget("to", ""),
+                    order=qget("order", "desc"),
+                )
+                self._send_json(data)
+                return
+
+            if path == "/api/search":
+                data = pkg.search_messages(
+                    query=qget("q", ""),
+                    channel_id=qget("channel_id", ""),
+                    guild_id=qget("guild_id", ""),
+                    kind=qget("kind", "all"),
+                    has_attachments=qget("attachments", "0") in ("1", "true", "yes"),
+                    date_from=qget("from", ""),
+                    date_to=qget("to", ""),
+                    offset=max(0, qint("offset", 0)),
+                    limit=min(200, max(1, qint("limit", 50))),
+                )
+                self._send_json(data)
+                return
+
+            if path == "/api/servers":
+                servers = sorted(
+                    pkg.servers.values(),
+                    key=lambda s: (s["message_count"], s["name"].lower()),
+                    reverse=True,
+                )
+                self._send_json({"servers": servers})
+                return
+
+            if path.startswith("/api/servers/"):
+                sid = urllib.parse.unquote(path[len("/api/servers/") :])
+                self._send_json(pkg.get_server_detail(sid))
+                return
+
+            if path == "/api/account":
+                self._send_json({
+                    "account": pkg.account,
+                    "has_avatar": pkg.avatar_relpath is not None,
+                    "user_directory_size": len(pkg.user_directory),
+                })
+                return
+
+            if path == "/api/ads":
+                self._send_json({"ads": pkg.ads})
+                return
+
+            if path == "/api/activities":
+                self._send_json({"activities": pkg.activities})
+                return
+
+            if path == "/api/activity":
+                self._send_json({"files": pkg.activity_files})
+                return
+
+            if path == "/api/activity/events":
+                rel = qget("path", "")
+                data = pkg.read_activity_events(
+                    relpath=rel,
+                    offset=max(0, qint("offset", 0)),
+                    limit=min(200, max(1, qint("limit", 50))),
+                    event_filter=qget("filter", ""),
+                )
+                self._send_json(data)
+                return
+
+            if path == "/api/tickets":
+                self._send_json({"tickets": pkg.support_tickets})
+                return
+
+            if path == "/api/files":
+                self._send_json({"files": pkg.list_raw_files(prefix=qget("prefix", ""))})
+                return
+
+            if path == "/api/file":
+                rel = qget("path", "")
+                self._send_json(pkg.read_raw_file(rel))
+                return
+
+            if path == "/api/file/raw":
+                rel = qget("path", "")
+                if not pkg.source.exists(rel):
+                    self.send_error(HTTPStatus.NOT_FOUND)
+                    return
+                data = pkg.source.read_bytes(rel)
+                mime, _ = mimetypes.guess_type(rel)
+                self._send_bytes(data, mime or "application/octet-stream")
+                return
+
+        self._send_json({"error": "Not found"}, status=404)
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser(description="Discord Data Package Explorer")
+    ap.add_argument("package", nargs="?", help="Path to package.zip or extracted folder")
+    ap.add_argument("--host", default="127.0.0.1", help="Bind host (default: 127.0.0.1)")
+    ap.add_argument("--port", type=int, default=8765, help="Bind port (default: 8765)")
+    ap.add_argument("--no-browser", action="store_true", help="Do not open browser automatically")
+    args = ap.parse_args()
+
+    if args.package:
+        print(f"Loading Discord data package: {args.package} ...")
+        summary = STATE.load(args.package)
+        st = summary["stats"]
+        print(
+            f"Loaded {st['total_messages']:,} messages across {st['total_channels']:,} channels "
+            f"and {st['total_servers']:,} servers."
+        )
+
+    server = ThreadingHTTPServer((args.host, args.port), RequestHandler)
+    url = f"http://{args.host}:{args.port}"
+    print(f"Discord Data Package Explorer running at {url}")
+    print("Press Ctrl+C to stop.")
+
+    if not args.no_browser:
+        threading.Timer(0.6, lambda: webbrowser.open(url)).start()
+
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        print("\nShutting down...")
+    finally:
+        server.server_close()
+        if STATE.package is not None:
+            STATE.package.close()
+
+
+if __name__ == "__main__":
+    main()
