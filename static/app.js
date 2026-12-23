@@ -390,6 +390,7 @@ async function loadChannelMessages() {
     `ID: ${ch.id}`,
   ];
   $("#chat-meta").textContent = parts.join(" · ");
+  $("#dm-export-controls").classList.toggle("hidden", !ch.is_dm);
 
   const box = $("#chat-messages");
   if (!data.messages.length) {
@@ -417,7 +418,9 @@ async function loadChannelMessages() {
   }
 }
 
-function renderMessageCard(m, authorName, highlightQuery, showChannelTag) {
+function renderMessageCard(m, defaultAuthorName, highlightQuery, showChannelTag) {
+  const authorName = m.author || defaultAuthorName;
+  const importedCls = m.imported ? " msg-imported" : "";
   const chTag = showChannelTag
     ? `<span class="msg-channel-tag" data-jump-channel="${esc(m.channel_id)}">${m.is_dm ? "@" : "#"}${esc(m.channel_name)}${m.guild_name ? " · " + esc(m.guild_name) : ""}</span>`
     : "";
@@ -425,7 +428,7 @@ function renderMessageCard(m, authorName, highlightQuery, showChannelTag) {
   const mediaHtml = buildMediaHtml(m);
 
   return `
-    <div class="msg-card">
+    <div class="msg-card${importedCls}">
       <div class="msg-head">
         <span class="msg-author">${esc(authorName)}</span>
         <span class="msg-time">${esc(m.timestamp)}</span>
@@ -1033,6 +1036,19 @@ function debounce(fn, ms) {
   };
 }
 
+function showImportNotice(message, isError) {
+  let el = $("#dm-import-notice");
+  if (!el) {
+    el = document.createElement("div");
+    el.id = "dm-import-notice";
+    $("#chat-header").appendChild(el);
+  }
+  el.className = `import-banner${isError ? " error" : ""}`;
+  el.textContent = message;
+  clearTimeout(el._timer);
+  el._timer = setTimeout(() => el.remove(), 6000);
+}
+
 function bindEvents() {
   $("#btn-load-pkg").addEventListener("click", () => loadPackage($("#pkg-path-input").value));
   $("#pkg-path-input").addEventListener("keydown", (e) => {
@@ -1094,6 +1110,47 @@ function bindEvents() {
   $("#chat-next").addEventListener("click", () => {
     state.chatOffset += state.chatLimit;
     loadChannelMessages();
+  });
+
+  $("#btn-export-dm").addEventListener("click", () => {
+    if (!state.activeChannelId) return;
+    const fmt = $("#dm-export-format").value || "txt";
+    window.location.href = `/api/channels/${encodeURIComponent(state.activeChannelId)}/export?format=${encodeURIComponent(fmt)}`;
+  });
+
+  $("#btn-import-dm").addEventListener("click", () => {
+    if (!state.activeChannelId) return;
+    $("#dm-import-file").value = "";
+    $("#dm-import-file").click();
+  });
+
+  $("#dm-import-file").addEventListener("change", async (e) => {
+    const file = e.target.files?.[0];
+    if (!file || !state.activeChannelId) return;
+    const btn = $("#btn-import-dm");
+    const prevText = btn.textContent;
+    btn.disabled = true;
+    btn.textContent = "Importing…";
+    try {
+      const content = await file.text();
+      const res = await api(`/api/channels/${encodeURIComponent(state.activeChannelId)}/import`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ filename: file.name, content }),
+      });
+      await loadChannels();
+      await loadChannelMessages();
+      showImportNotice(
+        `Merged ${fmtNum(res.added)} messages from ${res.author}` +
+          (res.skipped ? ` (${fmtNum(res.skipped)} duplicates skipped)` : ""),
+        false
+      );
+    } catch (err) {
+      showImportNotice(`Import failed: ${err.message}`, true);
+    } finally {
+      btn.disabled = false;
+      btn.textContent = prevText;
+    }
   });
 
   // Global search

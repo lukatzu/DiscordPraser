@@ -786,6 +786,131 @@ class DiscordPackage:
             "messages": page,
         }
 
+    def import_channel_messages(
+        self,
+        channel_id: str,
+        raw_text: str,
+        filename: str = "",
+        author_name: str = "",
+    ) -> dict[str, Any]:
+        """Merge an exported DM JSON or raw Discord messages.json/messages.csv into a channel."""
+        channel = self.channels.get(channel_id)
+        if not channel:
+            return {"error": "Channel not found"}
+
+        default_author = (
+            author_name.strip()
+            or (channel["recipient_names"][0] if channel.get("recipient_names") else "")
+            or channel["name"].replace("Direct Message with ", "").strip()
+            or "Friend"
+        )
+
+        parsed_msgs: list[dict[str, Any]] = []
+        resolved_author = default_author
+
+        stripped = raw_text.lstrip()
+        is_json = filename.lower().endswith(".json") or stripped.startswith(("{", "["))
+
+        if is_json:
+            data = _safe_json_loads(raw_text)
+            if data is None:
+                return {"error": "Invalid JSON file"}
+            if isinstance(data, dict):
+                auth_obj = data.get("author")
+                if isinstance(auth_obj, dict):
+                    resolved_author = (
+                        author_name.strip()
+                        or auth_obj.get("global_name")
+                        or auth_obj.get("username")
+                        or default_author
+                    )
+                raw_list = data.get("messages")
+                if not isinstance(raw_list, list):
+                    return {"error": "JSON object does not contain a 'messages' list"}
+            elif isinstance(data, list):
+                raw_list = data
+            else:
+                return {"error": "Unsupported JSON structure"}
+
+            for m in raw_list:
+                if not isinstance(m, dict):
+                    continue
+                ts = str(m.get("timestamp") or m.get("Timestamp") or "")
+                content = str(
+                    m.get("content")
+                    if m.get("content") is not None
+                    else (m.get("Contents") if m.get("Contents") is not None else (m.get("contents") or ""))
+                )
+                attachments = _normalize_attachments(
+                    m.get("attachments") if m.get("attachments") is not None else m.get("Attachments")
+                )
+                msg_author = str(m.get("author") or resolved_author)
+                parsed_msgs.append({
+                    "id": str(m.get("id") or m.get("ID") or ""),
+                    "timestamp": ts,
+                    "content": content,
+                    "attachments": attachments,
+                    "author": msg_author,
+                    "imported": True,
+                })
+        else:
+            # CSV fallback (legacy messages.csv)
+            reader = csv.DictReader(io.StringIO(raw_text))
+            for row in reader:
+                ts = str(row.get("Timestamp") or row.get("timestamp") or "")
+                content = str(row.get("Contents") or row.get("contents") or "")
+                attachments = _normalize_attachments(row.get("Attachments") or row.get("attachments"))
+                if not ts and not content and not attachments:
+                    continue
+                parsed_msgs.append({
+                    "id": str(row.get("ID") or row.get("id") or ""),
+                    "timestamp": ts,
+                    "content": content,
+                    "attachments": attachments,
+                    "author": resolved_author,
+                    "imported": True,
+                })
+
+        if not parsed_msgs:
+            return {"error": "No messages found in imported file"}
+
+        existing = self.messages_by_channel.get(channel_id, [])
+        existing_ids = {m["id"] for m in existing if m.get("id")}
+        existing_sigs = {
+            (m["timestamp"], m["content"], m.get("author", ""))
+            for m in existing
+        }
+
+        added = 0
+        for m in parsed_msgs:
+            if m["id"] and m["id"] in existing_ids:
+                continue
+            sig = (m["timestamp"], m["content"], m.get("author", ""))
+            if not m["id"] and sig in existing_sigs:
+                continue
+            existing.append(m)
+            if m["id"]:
+                existing_ids.add(m["id"])
+            existing_sigs.add(sig)
+            added += 1
+
+        existing.sort(key=lambda x: x["timestamp"])
+        self.messages_by_channel[channel_id] = existing
+
+        channel["message_count"] = len(existing)
+        channel["attachment_count"] = sum(len(m["attachments"]) for m in existing)
+        if existing:
+            channel["first_timestamp"] = existing[0]["timestamp"]
+            channel["last_timestamp"] = existing[-1]["timestamp"]
+
+        return {
+            "ok": True,
+            "added": added,
+            "skipped": len(parsed_msgs) - added,
+            "author": resolved_author,
+            "total": len(existing),
+        }
+
     def search_messages(
         self,
         query: str = "",

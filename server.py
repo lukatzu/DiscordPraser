@@ -292,6 +292,29 @@ class RequestHandler(BaseHTTPRequestHandler):
                 self._send_json({"error": str(exc)}, status=400)
             return
 
+        if parsed.path.startswith("/api/channels/") and parsed.path.endswith("/import"):
+            try:
+                cid = urllib.parse.unquote(parsed.path[len("/api/channels/") : -len("/import")])
+                body = self._read_json_body()
+                raw_text = body.get("content") or ""
+                filename = body.get("filename") or ""
+                author_name = body.get("author") or ""
+                if not raw_text.strip():
+                    self._send_json({"error": "Uploaded file is empty"}, status=400)
+                    return
+                with STATE.lock:
+                    pkg = self._require_pkg()
+                    if pkg is None:
+                        return
+                    res = pkg.import_channel_messages(cid, raw_text, filename=filename, author_name=author_name)
+                if "error" in res:
+                    self._send_json(res, status=400)
+                else:
+                    self._send_json(res)
+            except Exception as exc:
+                self._send_json({"error": str(exc)}, status=400)
+            return
+
         self._send_json({"error": "Not found"}, status=404)
 
     def _handle_api_get(self, path: str, qget: Any, qint: Any) -> None:
@@ -345,6 +368,96 @@ class RequestHandler(BaseHTTPRequestHandler):
                     guild_id=qget("guild_id", ""),
                 )
                 self._send_json({"channels": channels})
+                return
+
+            if path.startswith("/api/channels/") and path.endswith("/export"):
+                cid = urllib.parse.unquote(path[len("/api/channels/") : -len("/export")])
+                fmt = qget("format", "txt").lower()
+                channel = pkg.channels.get(cid)
+                if not channel:
+                    self._send_json({"error": "Channel not found"}, status=404)
+                    return
+
+                msgs = pkg.messages_by_channel.get(cid, [])
+                author = (
+                    pkg.account.get("global_name")
+                    or pkg.account.get("username")
+                    or "You"
+                )
+                safe_name = re.sub(r"[^a-zA-Z0-9._-]+", "_", channel["name"]).strip("_") or cid
+                prefix = "dm" if channel["is_dm"] else "channel"
+
+                if fmt == "json":
+                    payload = json.dumps(
+                        {
+                            "channel": channel,
+                            "author": {
+                                "id": pkg.account.get("id"),
+                                "username": pkg.account.get("username"),
+                                "global_name": pkg.account.get("global_name"),
+                            },
+                            "message_count": len(msgs),
+                            "messages": msgs,
+                        },
+                        ensure_ascii=False,
+                        indent=2,
+                    ).encode("utf-8")
+                    filename = f"{prefix}_{safe_name}_{cid}.json"
+                    ctype = "application/json; charset=utf-8"
+                elif fmt == "html":
+                    rows = []
+                    for m in msgs:
+                        msg_author = m.get("author") or author
+                        body = html.escape(m["content"]).replace("\n", "<br>")
+                        atts = "".join(
+                            f'<div><a href="{html.escape(a)}" target="_blank" rel="noopener">{html.escape(a)}</a></div>'
+                            for a in m["attachments"]
+                        )
+                        rows.append(
+                            f'<div class="msg"><div class="head"><strong>{html.escape(msg_author)}</strong>'
+                            f' <span class="ts">{html.escape(m["timestamp"])}</span></div>'
+                            f'<div class="body">{body or "<em>(no text)</em>"}</div>'
+                            f'{f"<div class=att>{atts}</div>" if atts else ""}</div>'
+                        )
+                    doc = (
+                        "<!DOCTYPE html><html lang='en'><head><meta charset='UTF-8'>"
+                        f"<title>{html.escape(channel['name'])} — Export</title>"
+                        "<style>body{background:#313338;color:#f2f3f5;font-family:Segoe UI,sans-serif;max-width:860px;margin:24px auto;padding:0 16px;}"
+                        "h1{margin:0 0 4px;}p.meta{color:#949ba4;margin:0 0 20px;}"
+                        ".msg{background:#2b2d31;border-radius:8px;padding:10px 14px;margin-bottom:8px;}"
+                        ".ts{color:#949ba4;font-size:12px;font-family:monospace;margin-left:8px;}"
+                        ".body{margin-top:4px;word-break:break-word;}.att{margin-top:6px;font-size:12px;}a{color:#00a8fc;}</style>"
+                        f"</head><body><h1>{html.escape(channel['name'])}</h1>"
+                        f"<p class='meta'>Channel ID: {html.escape(cid)} · {len(msgs)} messages</p>"
+                        f"{''.join(rows)}</body></html>"
+                    )
+                    payload = doc.encode("utf-8")
+                    filename = f"{prefix}_{safe_name}_{cid}.html"
+                    ctype = "text/html; charset=utf-8"
+                else:
+                    lines = [
+                        f"Conversation: {channel['name']}",
+                        f"Channel ID: {cid}",
+                        f"Type: {channel['type']}",
+                        f"Messages: {len(msgs)}",
+                        "=" * 60,
+                        "",
+                    ]
+                    for m in msgs:
+                        msg_author = m.get("author") or author
+                        lines.append(f"[{m['timestamp']}] {msg_author}: {m['content']}")
+                        for a in m["attachments"]:
+                            lines.append(f"  [Attachment] {a}")
+                    payload = ("\n".join(lines) + "\n").encode("utf-8")
+                    filename = f"{prefix}_{safe_name}_{cid}.txt"
+                    ctype = "text/plain; charset=utf-8"
+
+                self.send_response(200)
+                self.send_header("Content-Type", ctype)
+                self.send_header("Content-Disposition", f'attachment; filename="{filename}"')
+                self.send_header("Content-Length", str(len(payload)))
+                self.end_headers()
+                self.wfile.write(payload)
                 return
 
             if path.startswith("/api/channels/") and path.endswith("/messages"):

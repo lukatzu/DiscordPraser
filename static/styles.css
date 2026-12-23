@@ -639,6 +639,19 @@ input:focus, select:focus {
   margin: 0 0 2px;
   font-size: 16px;
 }
+.chat-header-top {
+  display: flex;
+  justify-content: space-between;
+  align-items: flex-start;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+.export-controls {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
 .chat-controls {
   display: flex;
   flex-wrap: wrap;
@@ -667,6 +680,25 @@ input:focus, select:focus {
 }
 .msg-card:hover {
   border-color: var(--border);
+}
+.msg-card.msg-imported {
+  border-left: 3px solid var(--green);
+}
+.msg-card.msg-imported .msg-author {
+  color: #57f287;
+}
+.import-banner {
+  font-size: 12px;
+  padding: 6px 10px;
+  border-radius: 6px;
+  background: rgba(35, 165, 90, 0.18);
+  border: 1px solid var(--green);
+  color: #a6f4c5;
+}
+.import-banner.error {
+  background: rgba(218, 55, 60, 0.18);
+  border-color: var(--red);
+  color: #ffb4b6;
 }
 .msg-head {
   display: flex;

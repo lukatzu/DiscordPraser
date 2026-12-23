@@ -150,9 +150,21 @@
 
         <div class="chat-pane">
           <div id="chat-header" class="chat-header">
-            <div>
-              <h3 id="chat-title">Select a channel</h3>
-              <p id="chat-meta" class="muted">Pick a DM or server channel on the left to browse messages.</p>
+            <div class="chat-header-top">
+              <div>
+                <h3 id="chat-title">Select a channel</h3>
+                <p id="chat-meta" class="muted">Pick a DM or server channel on the left to browse messages.</p>
+              </div>
+              <div id="dm-export-controls" class="export-controls hidden">
+                <input id="dm-import-file" type="file" accept=".json,.csv" class="hidden" />
+                <button id="btn-import-dm" class="btn btn-secondary" type="button" title="Merge an exported DM JSON or friend's messages.json / messages.csv">⬆ Import / Merge</button>
+                <select id="dm-export-format" title="Export format">
+                  <option value="txt">TXT</option>
+                  <option value="json">JSON</option>
+                  <option value="html">HTML</option>
+                </select>
+                <button id="btn-export-dm" class="btn btn-primary" type="button">⬇ Export Conversation</button>
+              </div>
             </div>
             <div class="chat-controls">
               <input id="chat-filter-q" type="text" placeholder="Search in channel…" />
