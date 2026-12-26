@@ -27,7 +27,13 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 
-from parser import DiscordPackage, find_default_packages
+from parser import (
+    DiscordPackage,
+    find_default_packages,
+    format_timestamp_tz,
+    get_local_tz_label,
+)
+from storage import LocalStore
 
 BASE_DIR = Path(__file__).resolve().parent
 STATIC_DIR = BASE_DIR / "static"
@@ -36,20 +42,220 @@ STATIC_DIR = BASE_DIR / "static"
 class AppState:
     def __init__(self) -> None:
         self.lock = threading.RLock()
+        self.store = LocalStore(BASE_DIR)
+        self.settings: dict[str, Any] = self.store.load_settings()
         self.package: DiscordPackage | None = None
         self.loading_error: str | None = None
 
     def load(self, path: str) -> dict[str, Any]:
         with self.lock:
             self.loading_error = None
-            new_pkg = DiscordPackage(path)
+            tz = self.settings.get("timezone", "local")
+            ignored = self.settings.get("ignored_words", [])
+            new_pkg = DiscordPackage(path, tz_spec=tz, ignored_words=ignored)
+            merges = self.store.load_all_merges(new_pkg.get_package_key())
+            if merges:
+                new_pkg.apply_persisted_merges(merges)
             if self.package is not None:
                 self.package.close()
             self.package = new_pkg
+            self.settings = self.store.add_recent_package(new_pkg.source_path)
             return self.package.get_summary()
+
+    def update_settings(
+        self,
+        timezone: str | None = None,
+        ignored_words: list[str] | None = None,
+        add_ignored: str | None = None,
+        remove_ignored: str | None = None,
+        remove_recent: str | None = None,
+    ) -> dict[str, Any]:
+        with self.lock:
+            if remove_recent is not None:
+                self.settings = self.store.remove_recent_package(remove_recent)
+            if any(x is not None for x in (timezone, ignored_words, add_ignored, remove_ignored)):
+                self.settings = self.store.update_settings(
+                    timezone=timezone,
+                    ignored_words=ignored_words,
+                    add_ignored=add_ignored,
+                    remove_ignored=remove_ignored,
+                )
+                if self.package is not None:
+                    self.package.refresh_stats(
+                        tz_spec=self.settings.get("timezone", "local"),
+                        ignored_words=self.settings.get("ignored_words", []),
+                    )
+            return dict(self.settings)
 
 
 STATE = AppState()
+
+
+def _render_wrapped_html(pkg: DiscordPackage, stats: dict[str, Any], tz_label: str) -> str:
+    """Build a standalone dark-themed HTML Overview / Discord Wrapped report."""
+    user = pkg.account or {}
+    uname = user.get("global_name") or user.get("username") or "Discord User"
+    year = stats.get("year")
+    title = f"Discord Wrapped {year} — {uname}" if year else f"Discord Overview — {uname}"
+    subtitle = (
+        f"Year {year}"
+        if year
+        else (
+            f"{(stats.get('earliest_message') or '')[:10]} to {(stats.get('latest_message') or '')[:10]}"
+            if stats.get("earliest_message")
+            else "All Time"
+        )
+    )
+
+    busiest = stats.get("busiest_day")
+    streak = stats.get("longest_streak")
+    cards = [
+        ("Total Messages", f"{stats['total_messages']:,}", f"{stats['dm_messages']:,} DMs · {stats['server_messages']:,} Servers"),
+        ("Words Written", f"{stats['total_words']:,}", f"{stats['total_channels']:,} channels · {stats['total_servers']:,} servers"),
+        ("Attachments & Links", f"{stats['total_attachments']:,}", f"{stats.get('total_links', 0):,} shared links"),
+        (
+            "Busiest Day",
+            busiest["date"] if busiest else "—",
+            f"{busiest['count']:,} messages" if busiest else "No dated messages",
+        ),
+        (
+            "Longest Streak",
+            f"{streak['days']} days" if streak else "—",
+            f"{streak['start']} → {streak['end']}" if streak else "—",
+        ),
+    ]
+    cards_html = "".join(
+        f"<div class='card stat'><div class='lbl'>{html.escape(lbl)}</div>"
+        f"<div class='val'>{html.escape(val)}</div><div class='sub'>{html.escape(sub)}</div></div>"
+        for lbl, val, sub in cards
+    )
+
+    by_month = stats.get("by_month") or []
+    max_m = max([c for _, c in by_month] or [1])
+    month_bars = "".join(
+        f"<div class='bar-col' title='{html.escape(ym)}: {cnt:,}'>"
+        f"<div class='bar-fill' style='height:{max(2, round(cnt / max_m * 100))}%'></div>"
+        f"<div class='bar-lbl'>{html.escape(ym[2:])}</div></div>"
+        for ym, cnt in by_month
+    )
+
+    by_hour = stats.get("by_hour") or [0] * 24
+    max_h = max(by_hour or [1]) or 1
+    hour_bars = "".join(
+        f"<div class='bar-col' title='{hr:02d}:00 — {cnt:,}'>"
+        f"<div class='bar-fill' style='height:{max(2, round(cnt / max_h * 100))}%'></div>"
+        f"<div class='bar-lbl'>{f'{hr:02d}' if hr % 3 == 0 else ''}</div></div>"
+        for hr, cnt in enumerate(by_hour)
+    )
+
+    wd_names = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"]
+    by_wd = stats.get("by_weekday") or [0] * 7
+    max_wd = max(by_wd or [1]) or 1
+    wd_bars = "".join(
+        f"<div class='bar-col' title='{wd_names[i]}: {cnt:,}'>"
+        f"<div class='bar-fill' style='height:{max(2, round(cnt / max_wd * 100))}%'></div>"
+        f"<div class='bar-lbl'>{wd_names[i]}</div></div>"
+        for i, cnt in enumerate(by_wd)
+    )
+
+    def _rank_rows(rows: list[tuple[str, str, int]]) -> str:
+        if not rows:
+            return "<p class='muted'>None</p>"
+        mx = max(r[2] for r in rows) or 1
+        return "".join(
+            f"<div class='rrow'><div class='rname'>{html.escape(name)}"
+            f"<span class='muted'>{html.escape(sub)}</span></div>"
+            f"<div class='rbar-w'><div class='rbar' style='width:{round(cnt / mx * 100)}%'></div></div>"
+            f"<div class='rcnt'>{cnt:,}</div></div>"
+            for name, sub, cnt in rows
+        )
+
+    top_ch_html = _rank_rows([
+        (f"{'@' if c['is_dm'] else '#'}{c['name']}", f" ({c['guild_name']})" if c.get("guild_name") else "", c["message_count"])
+        for c in (stats.get("top_channels") or [])[:12]
+    ])
+    top_srv_html = _rank_rows([
+        (s["name"], f" ({s['channel_count']} ch)", s["message_count"])
+        for s in (stats.get("top_servers") or [])[:12]
+    ])
+
+    words_html = "".join(
+        f"<span class='pill'>{html.escape(w)} <span class='muted'>({c:,})</span></span>"
+        for w, c in (stats.get("top_words") or [])
+    )
+    phrases_html = "".join(
+        f"<span class='pill'>{html.escape(p)} <span class='muted'>({c:,})</span></span>"
+        for p, c in (stats.get("top_phrases") or [])
+    )
+    emojis_html = "".join(
+        f"<span class='pill'>{html.escape(e['label'])} <span class='muted'>({e['count']:,})</span></span>"
+        for e in (stats.get("top_emojis") or [])
+    )
+    domains_html = "".join(
+        f"<span class='pill'>{html.escape(d)} <span class='muted'>({c:,})</span></span>"
+        for d, c in (stats.get("top_domains") or [])
+    )
+
+    return f"""<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>{html.escape(title)}</title>
+<style>
+  body{{background:#1e1f22;color:#f2f3f5;font-family:Segoe UI,system-ui,sans-serif;margin:0;padding:28px 20px;}}
+  .wrap{{max-width:1040px;margin:0 auto;}}
+  .hero{{background:linear-gradient(135deg,#5865f2,#3c45a5);border-radius:14px;padding:24px 28px;margin-bottom:20px;}}
+  .hero h1{{margin:0 0 6px;font-size:26px;}}
+  .hero p{{margin:0;opacity:.9;font-size:14px;}}
+  .grid{{display:grid;grid-template-columns:repeat(auto-fit,minmax(180px,1fr));gap:12px;margin-bottom:18px;}}
+  .two{{display:grid;grid-template-columns:repeat(auto-fit,minmax(360px,1fr));gap:16px;margin-bottom:16px;}}
+  .card{{background:#2b2d31;border:1px solid #3f4147;border-radius:10px;padding:16px;margin-bottom:16px;}}
+  .card h2{{margin:0 0 12px;font-size:15px;}}
+  .stat .lbl{{font-size:11px;text-transform:uppercase;letter-spacing:.05em;color:#949ba4;}}
+  .stat .val{{font-size:24px;font-weight:700;margin-top:4px;}}
+  .stat .sub{{font-size:12px;color:#949ba4;margin-top:3px;}}
+  .muted{{color:#949ba4;}}
+  .bars{{display:flex;align-items:flex-end;gap:4px;height:150px;padding-top:12px;overflow-x:auto;}}
+  .bar-col{{flex:1;min-width:12px;height:100%;display:flex;flex-direction:column;justify-content:flex-end;align-items:center;}}
+  .bar-fill{{width:100%;background:#5865f2;border-radius:3px 3px 0 0;min-height:2px;}}
+  .bar-lbl{{font-size:10px;color:#949ba4;margin-top:4px;}}
+  .rrow{{display:flex;align-items:center;gap:10px;padding:4px 0;}}
+  .rname{{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:13px;}}
+  .rbar-w{{width:110px;height:8px;background:#1e1f22;border-radius:99px;overflow:hidden;}}
+  .rbar{{height:100%;background:#5865f2;}}
+  .rcnt{{width:58px;text-align:right;font-family:monospace;font-size:12px;color:#949ba4;}}
+  .pills{{display:flex;flex-wrap:wrap;gap:6px;}}
+  .pill{{background:#383a40;border:1px solid #3f4147;border-radius:99px;padding:4px 10px;font-size:12px;}}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <div class="hero">
+    <h1>{html.escape(title)}</h1>
+    <p>{html.escape(subtitle)} · Timezone: {html.escape(tz_label)} · Generated locally by Discord Data Package Explorer</p>
+  </div>
+  <div class="grid">{cards_html}</div>
+  <div class="two">
+    <div class="card"><h2>Messages Over Time (Monthly)</h2><div class="bars">{month_bars or "<p class='muted'>No data</p>"}</div></div>
+    <div class="card"><h2>Activity by Hour ({html.escape(tz_label)})</h2><div class="bars">{hour_bars}</div></div>
+  </div>
+  <div class="card"><h2>Activity by Day of Week</h2><div class="bars">{wd_bars}</div></div>
+  <div class="two">
+    <div class="card"><h2>Top Channels</h2>{top_ch_html}</div>
+    <div class="card"><h2>Top Servers</h2>{top_srv_html}</div>
+  </div>
+  <div class="two">
+    <div class="card"><h2>Most Used Words</h2><div class="pills">{words_html or "<span class='muted'>None</span>"}</div></div>
+    <div class="card"><h2>Most Used Phrases</h2><div class="pills">{phrases_html or "<span class='muted'>None</span>"}</div></div>
+  </div>
+  <div class="two">
+    <div class="card"><h2>Top Emojis</h2><div class="pills">{emojis_html or "<span class='muted'>None</span>"}</div></div>
+    <div class="card"><h2>Top Shared Domains</h2><div class="pills">{domains_html or "<span class='muted'>None</span>"}</div></div>
+  </div>
+</div>
+</body>
+</html>"""
 
 UNFURL_ALLOWED_HOSTS = {
     "tenor.com",
@@ -287,7 +493,38 @@ class RequestHandler(BaseHTTPRequestHandler):
                     self._send_json({"error": "Please provide a path to package.zip or extracted folder."}, status=400)
                     return
                 summary = STATE.load(pkg_path)
-                self._send_json({"ok": True, "summary": summary})
+                recent_packages = [
+                    {"path": p, "exists": Path(p).exists()}
+                    for p in STATE.settings.get("recent_packages", [])
+                ]
+                self._send_json({
+                    "ok": True,
+                    "summary": summary,
+                    "settings": dict(STATE.settings),
+                    "recent_packages": recent_packages,
+                })
+            except Exception as exc:
+                self._send_json({"error": str(exc)}, status=400)
+            return
+
+        if parsed.path == "/api/settings":
+            try:
+                body = self._read_json_body()
+                updated = STATE.update_settings(
+                    timezone=body.get("timezone"),
+                    ignored_words=body.get("ignored_words"),
+                    add_ignored=body.get("add_ignored"),
+                    remove_ignored=body.get("remove_ignored"),
+                    remove_recent=body.get("remove_recent"),
+                )
+                with STATE.lock:
+                    summary = STATE.package.get_summary() if STATE.package is not None else None
+                self._send_json({
+                    "ok": True,
+                    "settings": updated,
+                    "local_tz_label": get_local_tz_label(),
+                    "summary": summary,
+                })
             except Exception as exc:
                 self._send_json({"error": str(exc)}, status=400)
             return
@@ -307,6 +544,30 @@ class RequestHandler(BaseHTTPRequestHandler):
                     if pkg is None:
                         return
                     res = pkg.import_channel_messages(cid, raw_text, filename=filename, author_name=author_name)
+                    if "error" not in res:
+                        STATE.store.save_channel_merges(
+                            pkg.get_package_key(),
+                            cid,
+                            pkg.get_imported_messages(cid),
+                        )
+                if "error" in res:
+                    self._send_json(res, status=400)
+                else:
+                    self._send_json(res)
+            except Exception as exc:
+                self._send_json({"error": str(exc)}, status=400)
+            return
+
+        if parsed.path.startswith("/api/channels/") and parsed.path.endswith("/clear-imports"):
+            try:
+                cid = urllib.parse.unquote(parsed.path[len("/api/channels/") : -len("/clear-imports")])
+                with STATE.lock:
+                    pkg = self._require_pkg()
+                    if pkg is None:
+                        return
+                    res = pkg.clear_imported_messages(cid)
+                    if "error" not in res:
+                        STATE.store.clear_channel_merges(pkg.get_package_key(), cid)
                 if "error" in res:
                     self._send_json(res, status=400)
                 else:
@@ -322,10 +583,27 @@ class RequestHandler(BaseHTTPRequestHandler):
             with STATE.lock:
                 loaded = STATE.package is not None
                 summary = STATE.package.get_summary() if loaded and STATE.package else None
+                settings = dict(STATE.settings)
+            recent_packages = [
+                {"path": p, "exists": Path(p).exists()}
+                for p in settings.get("recent_packages", [])
+            ]
             self._send_json({
                 "loaded": loaded,
                 "summary": summary,
+                "settings": settings,
+                "local_tz_label": get_local_tz_label(),
+                "recent_packages": recent_packages,
                 "suggestions": find_default_packages(),
+            })
+            return
+
+        if path == "/api/settings":
+            with STATE.lock:
+                settings = dict(STATE.settings)
+            self._send_json({
+                "settings": settings,
+                "local_tz_label": get_local_tz_label(),
             })
             return
 
@@ -349,7 +627,48 @@ class RequestHandler(BaseHTTPRequestHandler):
                 return
 
             if path == "/api/summary":
-                self._send_json(pkg.get_summary())
+                year_raw = qget("year", "").strip()
+                year_val = int(year_raw) if year_raw.isdigit() else None
+                self._send_json(pkg.get_summary(year=year_val))
+                return
+
+            if path == "/api/stats":
+                year_raw = qget("year", "").strip()
+                year_val = int(year_raw) if year_raw.isdigit() else None
+                cid = qget("channel_id", "").strip() or None
+                stats = pkg.compute_stats(year=year_val, channel_id=cid)
+                self._send_json(stats)
+                return
+
+            if path == "/api/stats/export":
+                year_raw = qget("year", "").strip()
+                year_val = int(year_raw) if year_raw.isdigit() else None
+                stats = pkg.compute_stats(year=year_val, channel_id=None)
+                tz_spec = STATE.settings.get("timezone", "local")
+                tz_label = get_local_tz_label() if tz_spec == "local" else tz_spec
+                doc = _render_wrapped_html(pkg, stats, tz_label)
+                payload = doc.encode("utf-8")
+                fname = f"discord_wrapped_{year_val}.html" if year_val else "discord_overview_all_time.html"
+                self.send_response(200)
+                self.send_header("Content-Type", "text/html; charset=utf-8")
+                self.send_header("Content-Disposition", f'attachment; filename="{fname}"')
+                self.send_header("Content-Length", str(len(payload)))
+                self.end_headers()
+                self.wfile.write(payload)
+                return
+
+            if path == "/api/media":
+                data = pkg.get_media_items(
+                    channel_id=qget("channel_id", "").strip(),
+                    media_type=qget("type", "all"),
+                    kind=qget("kind", "all"),
+                    query=qget("q", ""),
+                    date_from=qget("from", ""),
+                    date_to=qget("to", ""),
+                    offset=max(0, qint("offset", 0)),
+                    limit=min(200, max(1, qint("limit", 60))),
+                )
+                self._send_json(data)
                 return
 
             if path == "/api/avatar":
@@ -408,6 +727,7 @@ class RequestHandler(BaseHTTPRequestHandler):
                     rows = []
                     for m in msgs:
                         msg_author = m.get("author") or author
+                        ts_disp = format_timestamp_tz(m["timestamp"], pkg.tz_spec)
                         body = html.escape(m["content"]).replace("\n", "<br>")
                         atts = "".join(
                             f'<div><a href="{html.escape(a)}" target="_blank" rel="noopener">{html.escape(a)}</a></div>'
@@ -415,7 +735,7 @@ class RequestHandler(BaseHTTPRequestHandler):
                         )
                         rows.append(
                             f'<div class="msg"><div class="head"><strong>{html.escape(msg_author)}</strong>'
-                            f' <span class="ts">{html.escape(m["timestamp"])}</span></div>'
+                            f' <span class="ts">{html.escape(ts_disp)}</span></div>'
                             f'<div class="body">{body or "<em>(no text)</em>"}</div>'
                             f'{f"<div class=att>{atts}</div>" if atts else ""}</div>'
                         )
@@ -445,7 +765,8 @@ class RequestHandler(BaseHTTPRequestHandler):
                     ]
                     for m in msgs:
                         msg_author = m.get("author") or author
-                        lines.append(f"[{m['timestamp']}] {msg_author}: {m['content']}")
+                        ts_disp = format_timestamp_tz(m["timestamp"], pkg.tz_spec)
+                        lines.append(f"[{ts_disp}] {msg_author}: {m['content']}")
                         for a in m["attachments"]:
                             lines.append(f"  [Attachment] {a}")
                     payload = ("\n".join(lines) + "\n").encode("utf-8")
@@ -471,6 +792,7 @@ class RequestHandler(BaseHTTPRequestHandler):
                     date_from=qget("from", ""),
                     date_to=qget("to", ""),
                     order=qget("order", "desc"),
+                    around_id=qget("around", "").strip(),
                 )
                 self._send_json(data)
                 return

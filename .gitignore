@@ -4,5 +4,6 @@ __pycache__/
 package/
 .venv/
 venv/
+.discordpraser_data/
 .DS_Store
 Thumbs.db

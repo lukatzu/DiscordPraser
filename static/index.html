@@ -37,6 +37,11 @@
         <span>Parsing and indexing package… this may take a few seconds for large archives.</span>
       </div>
 
+      <div id="recent-box" class="suggestions hidden">
+        <h3>Recent Packages</h3>
+        <div id="recent-list" class="suggestions-list"></div>
+      </div>
+
       <div id="suggestions-box" class="suggestions hidden">
         <h3>Detected in Downloads / Workspace</h3>
         <div id="suggestions-list" class="suggestions-list"></div>
@@ -67,6 +72,9 @@
         <button class="nav-item" data-view="search">
           <span class="nav-icon">🔍</span><span>Global Search</span>
         </button>
+        <button class="nav-item" data-view="media">
+          <span class="nav-icon">🖼️</span><span>Media &amp; Links</span>
+        </button>
         <button class="nav-item" data-view="servers">
           <span class="nav-icon">🛡️</span><span>Servers</span>
           <span id="badge-servers" class="nav-badge">0</span>
@@ -89,6 +97,38 @@
       </nav>
 
       <div class="nav-footer">
+        <label class="tz-footer-label" for="tz-select">Timezone</label>
+        <select id="tz-select" class="tz-select" title="Display &amp; stats timezone">
+          <option value="local">Local (System)</option>
+          <option value="UTC">UTC (UTC+0)</option>
+          <option value="UTC-12">UTC-12</option>
+          <option value="UTC-11">UTC-11</option>
+          <option value="UTC-10">UTC-10</option>
+          <option value="UTC-9">UTC-9</option>
+          <option value="UTC-8">UTC-8 (PST)</option>
+          <option value="UTC-7">UTC-7 (MST)</option>
+          <option value="UTC-6">UTC-6 (CST)</option>
+          <option value="UTC-5">UTC-5 (EST)</option>
+          <option value="UTC-4">UTC-4</option>
+          <option value="UTC-3">UTC-3</option>
+          <option value="UTC-2">UTC-2</option>
+          <option value="UTC-1">UTC-1</option>
+          <option value="UTC+1">UTC+1 (CET)</option>
+          <option value="UTC+2">UTC+2 (EET)</option>
+          <option value="UTC+3">UTC+3 (EEST)</option>
+          <option value="UTC+4">UTC+4</option>
+          <option value="UTC+5">UTC+5</option>
+          <option value="UTC+5:30">UTC+5:30 (IST)</option>
+          <option value="UTC+6">UTC+6</option>
+          <option value="UTC+7">UTC+7</option>
+          <option value="UTC+8">UTC+8</option>
+          <option value="UTC+9">UTC+9 (JST)</option>
+          <option value="UTC+10">UTC+10</option>
+          <option value="UTC+11">UTC+11</option>
+          <option value="UTC+12">UTC+12</option>
+          <option value="UTC+13">UTC+13</option>
+          <option value="UTC+14">UTC+14</option>
+        </select>
         <button id="btn-switch-pkg" class="btn btn-secondary btn-full" type="button">Switch Package</button>
       </div>
     </aside>
@@ -101,10 +141,35 @@
             <h2>Overview &amp; Statistics</h2>
             <p id="overview-source" class="muted"></p>
           </div>
-          <div id="overview-sections" class="pill-row"></div>
+          <div class="overview-actions">
+            <select id="overview-year-select" title="Filter overview stats by year">
+              <option value="">All Time</option>
+            </select>
+            <button id="btn-export-report" class="btn btn-primary" type="button" title="Export standalone Overview / Wrapped HTML report">⬇ Export Report</button>
+          </div>
         </header>
+        <div id="overview-sections" class="pill-row" style="margin-bottom: 14px;"></div>
 
         <div class="stats-grid" id="stats-cards"></div>
+
+        <div class="card">
+          <div class="card-head-row">
+            <div>
+              <h3 style="margin:0;">Daily Activity Heatmap</h3>
+              <p id="heatmap-subtitle" class="muted" style="font-size:12px;"></p>
+            </div>
+            <div class="heatmap-legend">
+              <span class="muted">Less</span>
+              <span class="hm-cell hm-0"></span>
+              <span class="hm-cell hm-1"></span>
+              <span class="hm-cell hm-2"></span>
+              <span class="hm-cell hm-3"></span>
+              <span class="hm-cell hm-4"></span>
+              <span class="muted">More</span>
+            </div>
+          </div>
+          <div id="chart-heatmap" class="heatmap-wrap"></div>
+        </div>
 
         <div class="charts-grid">
           <div class="card">
@@ -112,9 +177,14 @@
             <div id="chart-monthly" class="bar-chart horizontal-scroll"></div>
           </div>
           <div class="card">
-            <h3>Activity by Hour of Day (UTC / Export TZ)</h3>
+            <h3 id="hourly-chart-title">Activity by Hour of Day</h3>
             <div id="chart-hourly" class="bar-chart"></div>
           </div>
+        </div>
+
+        <div class="card">
+          <h3>Activity by Day of Week</h3>
+          <div id="chart-weekday" class="bar-chart bar-chart-compact"></div>
         </div>
 
         <div class="charts-grid">
@@ -128,9 +198,31 @@
           </div>
         </div>
 
-        <div class="card">
-          <h3>Most Used Words</h3>
-          <div id="top-words-cloud" class="pill-row"></div>
+        <div class="charts-grid">
+          <div class="card">
+            <div class="card-head-row">
+              <h3 style="margin:0;">Most Used Words</h3>
+              <button id="btn-manage-ignored" class="btn btn-ghost btn-sm" type="button">Ignored words (0)</button>
+            </div>
+            <p class="muted" style="font-size:12px;margin:4px 0 10px;">Click a word to search it, or click × to ignore it.</p>
+            <div id="top-words-cloud" class="pill-row"></div>
+          </div>
+          <div class="card">
+            <h3>Most Used Phrases</h3>
+            <p class="muted" style="font-size:12px;margin:-6px 0 10px;">Click a phrase to search it, or click × to ignore it.</p>
+            <div id="top-phrases-cloud" class="pill-row"></div>
+          </div>
+        </div>
+
+        <div class="charts-grid">
+          <div class="card">
+            <h3>Top Emojis</h3>
+            <div id="top-emojis-cloud" class="pill-row"></div>
+          </div>
+          <div class="card">
+            <h3>Top Shared Domains</h3>
+            <div id="top-domains-cloud" class="pill-row"></div>
+          </div>
         </div>
       </section>
 
@@ -155,18 +247,26 @@
                 <h3 id="chat-title">Select a channel</h3>
                 <p id="chat-meta" class="muted">Pick a DM or server channel on the left to browse messages.</p>
               </div>
-              <div id="dm-export-controls" class="export-controls hidden">
-                <input id="dm-import-file" type="file" accept=".json,.csv" class="hidden" />
-                <button id="btn-import-dm" class="btn btn-secondary" type="button" title="Merge an exported DM JSON or friend's messages.json / messages.csv">⬆ Import / Merge</button>
+              <div id="channel-header-actions" class="export-controls hidden">
+                <div class="segmented chat-mode-tabs" id="chat-mode-tabs">
+                  <button class="seg-btn active" data-mode="chat" type="button">Chat</button>
+                  <button class="seg-btn" data-mode="media" type="button">Media &amp; Links</button>
+                  <button class="seg-btn" data-mode="stats" type="button">📊 Stats</button>
+                </div>
+                <div id="dm-import-controls" class="export-controls hidden">
+                  <input id="dm-import-file" type="file" accept=".json,.csv" class="hidden" />
+                  <button id="btn-import-dm" class="btn btn-secondary" type="button" title="Merge an exported DM JSON or friend's messages.json / messages.csv">⬆ Import / Merge</button>
+                  <button id="btn-clear-imports" class="btn btn-ghost btn-danger hidden" type="button" title="Remove persisted imported messages from this DM">Clear Imported</button>
+                </div>
                 <select id="dm-export-format" title="Export format">
                   <option value="txt">TXT</option>
                   <option value="json">JSON</option>
                   <option value="html">HTML</option>
                 </select>
-                <button id="btn-export-dm" class="btn btn-primary" type="button">⬇ Export Conversation</button>
+                <button id="btn-export-dm" class="btn btn-primary" type="button">⬇ Export</button>
               </div>
             </div>
-            <div class="chat-controls">
+            <div id="chat-controls-bar" class="chat-controls">
               <input id="chat-filter-q" type="text" placeholder="Search in channel…" />
               <input id="chat-filter-from" type="date" title="From date" />
               <input id="chat-filter-to" type="date" title="To date" />
@@ -190,6 +290,23 @@
             <span id="chat-page-info" class="muted"></span>
             <button id="chat-next" class="btn btn-secondary">Next →</button>
           </div>
+
+          <!-- Per-Channel Media & Links Pane -->
+          <div id="channel-media-pane" class="channel-subpane hidden">
+            <div class="media-toolbar">
+              <div class="pill-row" id="ch-media-type-tabs"></div>
+              <input id="ch-media-q" type="text" placeholder="Filter links or filenames…" />
+            </div>
+            <div id="ch-media-grid" class="media-gallery-grid"></div>
+            <div id="ch-media-pagination" class="pagination hidden">
+              <button id="ch-media-prev" class="btn btn-secondary">← Previous</button>
+              <span id="ch-media-page-info" class="muted"></span>
+              <button id="ch-media-next" class="btn btn-secondary">Next →</button>
+            </div>
+          </div>
+
+          <!-- Per-Channel Mini-Stats Pane -->
+          <div id="channel-stats-pane" class="channel-subpane hidden"></div>
         </div>
       </section>
 
@@ -226,6 +343,39 @@
           <button id="gsearch-prev" class="btn btn-secondary">← Previous</button>
           <span id="gsearch-page-info" class="muted"></span>
           <button id="gsearch-next" class="btn btn-secondary">Next →</button>
+        </div>
+      </section>
+
+      <!-- GLOBAL MEDIA & LINKS GALLERY VIEW -->
+      <section id="view-media" class="view">
+        <header class="view-header">
+          <div>
+            <h2>Media &amp; Links Gallery</h2>
+            <p class="muted">Browse every image, GIF, video, audio clip, link, and attachment across your package.</p>
+          </div>
+        </header>
+
+        <div class="card search-bar-card">
+          <div class="pill-row" id="gmedia-type-tabs" style="margin-bottom:10px;"></div>
+          <div class="search-controls">
+            <input id="gmedia-q" type="text" placeholder="Filter by filename, domain, channel, or message text…" />
+            <select id="gmedia-kind">
+              <option value="all">All channels</option>
+              <option value="dm">DMs only</option>
+              <option value="server">Servers only</option>
+            </select>
+            <input id="gmedia-from" type="date" title="From date" />
+            <input id="gmedia-to" type="date" title="To date" />
+            <button id="gmedia-btn" class="btn btn-primary" type="button">Filter</button>
+          </div>
+        </div>
+
+        <div id="gmedia-meta" class="muted" style="margin-bottom: 12px;"></div>
+        <div id="gmedia-grid" class="media-gallery-grid"></div>
+        <div id="gmedia-pagination" class="pagination hidden">
+          <button id="gmedia-prev" class="btn btn-secondary">← Previous</button>
+          <span id="gmedia-page-info" class="muted"></span>
+          <button id="gmedia-next" class="btn btn-secondary">Next →</button>
         </div>
       </section>
 
@@ -302,6 +452,22 @@
         </div>
       </section>
     </main>
+  </div>
+
+  <!-- Ignored Words Manager Modal -->
+  <div id="ignored-modal" class="modal-backdrop hidden">
+    <div class="modal-card">
+      <div class="card-head-row" style="margin-bottom:12px;">
+        <h3 style="margin:0;">Custom Ignored Words &amp; Phrases</h3>
+        <button id="ignored-modal-close" class="btn btn-ghost btn-sm" type="button">✕</button>
+      </div>
+      <p class="muted" style="font-size:12px;margin-bottom:12px;">Words or phrases added here are excluded from Most Used Words and Most Used Phrases (saved locally across restarts).</p>
+      <div class="input-row" style="margin-bottom:12px;">
+        <input id="ignored-add-input" type="text" placeholder="Type a word or phrase to ignore…" />
+        <button id="ignored-add-btn" class="btn btn-primary" type="button">Add</button>
+      </div>
+      <div id="ignored-words-list" class="pill-row"></div>
+    </div>
   </div>
 
   <div id="lightbox" class="lightbox hidden">
