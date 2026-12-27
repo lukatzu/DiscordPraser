@@ -4,7 +4,7 @@ Zero external dependencies (Python standard library only).
 
 Usage:
     python server.py
-    python server.py "C:/Users/Luka/Downloads/package.zip"
+    python server.py "C:/Users/you/Downloads/package.zip"
     python server.py --port 8765 --no-browser
 """
 
