@@ -4,6 +4,12 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>Discord Data Package Explorer</title>
+  <meta name="description" content="Explore your Discord data package locally—browse messages, DMs, servers, media, stats, and activity logs without uploading files." />
+  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%235865f2'/%3E%3Ctext x='16' y='21' text-anchor='middle' font-family='system-ui,sans-serif' font-size='13' font-weight='800' fill='%23fff'%3EDP%3C/text%3E%3C/svg%3E" />
+  <meta property="og:title" content="Discord Data Package Explorer" />
+  <meta property="og:description" content="Explore your Discord data package locally—browse messages, DMs, servers, media, stats, and activity logs." />
+  <meta property="og:type" content="website" />
+  <meta name="twitter:card" content="summary" />
   <link rel="stylesheet" href="/styles.css" />
 </head>
 <body>
@@ -14,31 +20,31 @@
         <div class="brand-badge">DP</div>
         <div>
           <h1>Discord Data Package Explorer</h1>
-          <p>Browse your messages, DMs, servers, stats, account, ads, and activity locally. Supports both <code>package.zip</code> and extracted folders (Finnish &amp; English).</p>
+          <p>Browse your messages, DMs, servers, stats, account, ads, and activity locally. Supports both <code>package.zip</code> and extracted folders.</p>
         </div>
       </div>
 
       <div class="loader-input-group">
         <label for="pkg-path-input">Path to <code>package.zip</code> or extracted folder</label>
         <div class="input-row">
-          <input id="pkg-path-input" type="text" placeholder="C:\Users\Luka\Downloads\package.zip" />
+          <input id="pkg-path-input" type="text" placeholder="C:\Users\you\Downloads\package.zip" aria-describedby="loader-error" />
           <button id="btn-pick-zip" class="btn btn-secondary" type="button">Browse ZIP…</button>
           <button id="btn-pick-folder" class="btn btn-secondary" type="button">Browse Folder…</button>
         </div>
         <div class="loader-actions">
-          <button id="btn-load-pkg" class="btn btn-primary" type="button">Load Package</button>
+          <button id="btn-load-pkg" class="btn btn-primary" type="button">Load package</button>
           <button id="btn-cancel-loader" class="btn btn-ghost hidden" type="button">Cancel</button>
         </div>
       </div>
 
-      <div id="loader-error" class="alert alert-error hidden"></div>
+      <div id="loader-error" class="alert alert-error hidden" role="alert"></div>
       <div id="loader-progress" class="loader-progress hidden">
         <div class="spinner"></div>
         <span>Parsing and indexing package… this may take a few seconds for large archives.</span>
       </div>
 
       <div id="recent-box" class="suggestions hidden">
-        <h3>Recent Packages</h3>
+        <h3>Recent packages</h3>
         <div id="recent-list" class="suggestions-list"></div>
       </div>
 
@@ -53,7 +59,7 @@
   <div id="app" class="app hidden">
     <aside class="nav-rail">
       <div class="nav-brand">
-        <img id="nav-avatar" class="nav-avatar hidden" alt="Avatar" />
+        <img id="nav-avatar" class="nav-avatar hidden" width="36" height="36" alt="Avatar" />
         <div id="nav-avatar-fallback" class="brand-badge small">DP</div>
         <div class="nav-user">
           <div id="nav-username" class="nav-username">Discord Package</div>
@@ -63,37 +69,46 @@
 
       <nav class="nav-links" id="nav-links">
         <button class="nav-item active" data-view="overview">
-          <span class="nav-icon">📊</span><span>Overview &amp; Stats</span>
+          <span>Overview &amp; Stats</span>
         </button>
         <button class="nav-item" data-view="messages">
-          <span class="nav-icon">💬</span><span>Messages</span>
+          <span>Messages</span>
           <span id="badge-channels" class="nav-badge">0</span>
         </button>
         <button class="nav-item" data-view="search">
-          <span class="nav-icon">🔍</span><span>Global Search</span>
+          <span>Global Search</span>
         </button>
         <button class="nav-item" data-view="media">
-          <span class="nav-icon">🖼️</span><span>Media &amp; Links</span>
+          <span>Media &amp; Links</span>
         </button>
         <button class="nav-item" data-view="servers">
-          <span class="nav-icon">🛡️</span><span>Servers</span>
+          <span>Servers</span>
           <span id="badge-servers" class="nav-badge">0</span>
         </button>
-        <button class="nav-item" data-view="account">
-          <span class="nav-icon">👤</span><span>Account</span>
-        </button>
-        <button class="nav-item" data-view="ads">
-          <span class="nav-icon">🎯</span><span>Ads &amp; Quests</span>
-        </button>
         <button class="nav-item" data-view="activity">
-          <span class="nav-icon">📈</span><span>Activity</span>
+          <span>Activity</span>
         </button>
-        <button class="nav-item" data-view="tickets">
-          <span class="nav-icon">🎫</span><span>Support Tickets</span>
-        </button>
-        <button class="nav-item" data-view="files">
-          <span class="nav-icon">📁</span><span>Raw Files</span>
-        </button>
+
+        <div class="nav-more" id="nav-more">
+          <button class="nav-more-toggle" id="nav-more-toggle" type="button" aria-expanded="false">
+            <span>More</span>
+            <span class="nav-caret" id="nav-more-caret">▸</span>
+          </button>
+          <div class="nav-more-menu hidden" id="nav-more-menu">
+            <button class="nav-item nav-sub-item" data-view="account">
+              <span>Account</span>
+            </button>
+            <button class="nav-item nav-sub-item" data-view="ads">
+              <span>Ads &amp; Quests</span>
+            </button>
+            <button class="nav-item nav-sub-item" data-view="tickets">
+              <span>Support Tickets</span>
+            </button>
+            <button class="nav-item nav-sub-item" data-view="files">
+              <span>Raw Files</span>
+            </button>
+          </div>
+        </div>
       </nav>
 
       <div class="nav-footer">
@@ -129,7 +144,10 @@
           <option value="UTC+13">UTC+13</option>
           <option value="UTC+14">UTC+14</option>
         </select>
-        <button id="btn-switch-pkg" class="btn btn-secondary btn-full" type="button">Switch Package</button>
+        <div class="nav-footer-btns">
+          <button id="btn-merge-pkg" class="btn btn-secondary btn-full" type="button" title="Combine another package.zip or folder into the currently loaded archive">Merge Package</button>
+          <button id="btn-switch-pkg" class="btn btn-secondary btn-full" type="button">Switch Package</button>
+        </div>
       </div>
     </aside>
 
@@ -138,25 +156,24 @@
       <section id="view-overview" class="view active">
         <header class="view-header">
           <div>
-            <h2>Overview &amp; Statistics</h2>
+            <h2>Overview &amp; statistics</h2>
             <p id="overview-source" class="muted"></p>
           </div>
           <div class="overview-actions">
             <select id="overview-year-select" title="Filter overview stats by year">
               <option value="">All Time</option>
             </select>
-            <button id="btn-export-report" class="btn btn-primary" type="button" title="Export standalone Overview / Wrapped HTML report">⬇ Export Report</button>
+            <button id="btn-export-report" class="btn btn-primary" type="button" title="Export standalone Overview / Wrapped HTML report">Export report</button>
           </div>
         </header>
-        <div id="overview-sections" class="pill-row" style="margin-bottom: 14px;"></div>
 
         <div class="stats-grid" id="stats-cards"></div>
 
         <div class="card">
           <div class="card-head-row">
             <div>
-              <h3 style="margin:0;">Daily Activity Heatmap</h3>
-              <p id="heatmap-subtitle" class="muted" style="font-size:12px;"></p>
+              <h3 class="card-title-flush">Daily activity heatmap</h3>
+              <p id="heatmap-subtitle" class="muted card-hint"></p>
             </div>
             <div class="heatmap-legend">
               <span class="muted">Less</span>
@@ -173,27 +190,27 @@
 
         <div class="charts-grid">
           <div class="card">
-            <h3>Messages Over Time (Monthly)</h3>
+            <h3>Messages over time (monthly)</h3>
             <div id="chart-monthly" class="bar-chart horizontal-scroll"></div>
           </div>
           <div class="card">
-            <h3 id="hourly-chart-title">Activity by Hour of Day</h3>
+            <h3 id="hourly-chart-title">Activity by hour of day</h3>
             <div id="chart-hourly" class="bar-chart"></div>
           </div>
         </div>
 
         <div class="card">
-          <h3>Activity by Day of Week</h3>
+          <h3>Activity by day of week</h3>
           <div id="chart-weekday" class="bar-chart bar-chart-compact"></div>
         </div>
 
         <div class="charts-grid">
           <div class="card">
-            <h3>Top Channels</h3>
+            <h3>Top channels</h3>
             <div id="top-channels-list" class="rank-list"></div>
           </div>
           <div class="card">
-            <h3>Top Servers</h3>
+            <h3>Top servers</h3>
             <div id="top-servers-list" class="rank-list"></div>
           </div>
         </div>
@@ -201,26 +218,26 @@
         <div class="charts-grid">
           <div class="card">
             <div class="card-head-row">
-              <h3 style="margin:0;">Most Used Words</h3>
+              <h3 class="card-title-flush">Most used words</h3>
               <button id="btn-manage-ignored" class="btn btn-ghost btn-sm" type="button">Ignored words (0)</button>
             </div>
-            <p class="muted" style="font-size:12px;margin:4px 0 10px;">Click a word to search it, or click × to ignore it.</p>
+            <p class="muted card-hint card-hint-spaced">Click a word to search it, or click × to ignore it.</p>
             <div id="top-words-cloud" class="pill-row"></div>
           </div>
           <div class="card">
-            <h3>Most Used Phrases</h3>
-            <p class="muted" style="font-size:12px;margin:-6px 0 10px;">Click a phrase to search it, or click × to ignore it.</p>
+            <h3 class="card-title-flush">Most used phrases</h3>
+            <p class="muted card-hint card-hint-spaced">Click a phrase to search it, or click × to ignore it.</p>
             <div id="top-phrases-cloud" class="pill-row"></div>
           </div>
         </div>
 
         <div class="charts-grid">
           <div class="card">
-            <h3>Top Emojis</h3>
+            <h3>Top emojis</h3>
             <div id="top-emojis-cloud" class="pill-row"></div>
           </div>
           <div class="card">
-            <h3>Top Shared Domains</h3>
+            <h3>Top shared domains</h3>
             <div id="top-domains-cloud" class="pill-row"></div>
           </div>
         </div>
@@ -251,11 +268,11 @@
                 <div class="segmented chat-mode-tabs" id="chat-mode-tabs">
                   <button class="seg-btn active" data-mode="chat" type="button">Chat</button>
                   <button class="seg-btn" data-mode="media" type="button">Media &amp; Links</button>
-                  <button class="seg-btn" data-mode="stats" type="button">📊 Stats</button>
+                  <button class="seg-btn" data-mode="stats" type="button">Stats</button>
                 </div>
                 <div id="dm-import-controls" class="export-controls hidden">
                   <input id="dm-import-file" type="file" accept=".json,.csv" class="hidden" />
-                  <button id="btn-import-dm" class="btn btn-secondary" type="button" title="Merge an exported DM JSON or friend's messages.json / messages.csv">⬆ Import / Merge</button>
+                  <button id="btn-import-dm" class="btn btn-secondary" type="button" title="Merge an exported DM JSON or friend's messages.json / messages.csv">Import / Merge</button>
                   <button id="btn-clear-imports" class="btn btn-ghost btn-danger hidden" type="button" title="Remove persisted imported messages from this DM">Clear Imported</button>
                 </div>
                 <select id="dm-export-format" title="Export format">
@@ -263,7 +280,7 @@
                   <option value="json">JSON</option>
                   <option value="html">HTML</option>
                 </select>
-                <button id="btn-export-dm" class="btn btn-primary" type="button">⬇ Export</button>
+                <button id="btn-export-dm" class="btn btn-primary" type="button">Export</button>
               </div>
             </div>
             <div id="chat-controls-bar" class="chat-controls">
@@ -314,7 +331,7 @@
       <section id="view-search" class="view">
         <header class="view-header">
           <div>
-            <h2>Global Message Search</h2>
+            <h2>Global message search</h2>
             <p class="muted">Search across every DM and server channel in your package.</p>
           </div>
         </header>
@@ -337,7 +354,7 @@
           </div>
         </div>
 
-        <div id="gsearch-meta" class="muted" style="margin-bottom: 12px;"></div>
+        <div id="gsearch-meta" class="muted meta-row"></div>
         <div id="gsearch-results" class="search-results"></div>
         <div id="gsearch-pagination" class="pagination hidden">
           <button id="gsearch-prev" class="btn btn-secondary">← Previous</button>
@@ -350,13 +367,13 @@
       <section id="view-media" class="view">
         <header class="view-header">
           <div>
-            <h2>Media &amp; Links Gallery</h2>
+            <h2>Media &amp; links gallery</h2>
             <p class="muted">Browse every image, GIF, video, audio clip, link, and attachment across your package.</p>
           </div>
         </header>
 
         <div class="card search-bar-card">
-          <div class="pill-row" id="gmedia-type-tabs" style="margin-bottom:10px;"></div>
+          <div class="pill-row media-tabs-row" id="gmedia-type-tabs"></div>
           <div class="search-controls">
             <input id="gmedia-q" type="text" placeholder="Filter by filename, domain, channel, or message text…" />
             <select id="gmedia-kind">
@@ -370,7 +387,7 @@
           </div>
         </div>
 
-        <div id="gmedia-meta" class="muted" style="margin-bottom: 12px;"></div>
+        <div id="gmedia-meta" class="muted meta-row"></div>
         <div id="gmedia-grid" class="media-gallery-grid"></div>
         <div id="gmedia-pagination" class="pagination hidden">
           <button id="gmedia-prev" class="btn btn-secondary">← Previous</button>
@@ -396,7 +413,7 @@
       <section id="view-account" class="view">
         <header class="view-header">
           <div>
-            <h2>Account Details</h2>
+            <h2>Account details</h2>
             <p class="muted">Profile info, connections, relationships, and raw account data.</p>
           </div>
         </header>
@@ -407,7 +424,7 @@
       <section id="view-ads" class="view">
         <header class="view-header">
           <div>
-            <h2>Ads &amp; Quests</h2>
+            <h2>Ads &amp; quests</h2>
             <p class="muted">Ad targeting traits and Discord Quests status from your package.</p>
           </div>
         </header>
@@ -415,16 +432,35 @@
       </section>
 
       <!-- ACTIVITY VIEW -->
-      <section id="view-activity" class="view view-split">
-        <div class="channel-sidebar">
-          <div class="sidebar-top">
-            <h4 style="margin:0 0 8px;">Activity &amp; Activities Files</h4>
-            <input id="activity-file-search" type="text" placeholder="Filter files…" />
+      <section id="view-activity" class="view view-col">
+        <div class="activity-topbar">
+          <div>
+            <h2 class="activity-title">Activity insights</h2>
+            <p id="activity-subtitle" class="muted">Games played, voice sessions, platforms, and Discord telemetry from Activity logs.</p>
           </div>
-          <div id="activity-file-list" class="channel-list"></div>
+          <div class="overview-actions">
+            <div class="segmented chat-mode-tabs" id="activity-mode-tabs">
+              <button class="seg-btn active" data-actmode="insights" type="button">Insights</button>
+              <button class="seg-btn" data-actmode="raw" type="button">Raw Logs</button>
+            </div>
+          </div>
         </div>
-        <div class="detail-pane" id="activity-detail">
-          <div class="empty-state">Select an Activity (Toiminta) or Activities (Toiminnot) file to inspect events. Large analytics files are streamed safely.</div>
+
+        <div id="activity-insights-pane" class="activity-insights-pane">
+          <div class="empty-state">Click Activity to analyze your telemetry logs…</div>
+        </div>
+
+        <div id="activity-raw-pane" class="activity-raw-pane hidden">
+          <div class="channel-sidebar">
+            <div class="sidebar-top">
+              <h4 class="sidebar-heading">Activity files</h4>
+              <input id="activity-file-search" type="text" placeholder="Filter files…" />
+            </div>
+            <div id="activity-file-list" class="channel-list"></div>
+          </div>
+          <div class="detail-pane" id="activity-detail">
+            <div class="empty-state">Select an Activity or Activities file to inspect events. Large analytics files are streamed safely.</div>
+          </div>
         </div>
       </section>
 
@@ -432,7 +468,7 @@
       <section id="view-tickets" class="view">
         <header class="view-header">
           <div>
-            <h2>Support Tickets</h2>
+            <h2>Support tickets</h2>
             <p class="muted">Zendesk support tickets associated with your Discord email.</p>
           </div>
         </header>
@@ -454,15 +490,52 @@
     </main>
   </div>
 
-  <!-- Ignored Words Manager Modal -->
-  <div id="ignored-modal" class="modal-backdrop hidden">
-    <div class="modal-card">
-      <div class="card-head-row" style="margin-bottom:12px;">
-        <h3 style="margin:0;">Custom Ignored Words &amp; Phrases</h3>
-        <button id="ignored-modal-close" class="btn btn-ghost btn-sm" type="button">✕</button>
+  <!-- Multi-Package Merge Modal -->
+  <div id="merge-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="merge-modal-title">
+    <div class="modal-card modal-card-wide">
+      <div class="card-head-row modal-head">
+        <h3 id="merge-modal-title" class="card-title-flush">Merge another Discord data package</h3>
+        <button id="merge-modal-close" class="btn btn-ghost btn-sm" type="button" aria-label="Close">✕</button>
       </div>
-      <p class="muted" style="font-size:12px;margin-bottom:12px;">Words or phrases added here are excluded from Most Used Words and Most Used Phrases (saved locally across restarts).</p>
-      <div class="input-row" style="margin-bottom:12px;">
+      <p class="muted modal-desc">Combine an older or secondary <code>package.zip</code> or extracted folder with your currently loaded archive. Messages are deduplicated by ID so deleted channels or older history are restored cleanly.</p>
+
+      <div class="input-row modal-row">
+        <input id="merge-path-input" type="text" placeholder="Path to another package.zip or folder…" aria-describedby="merge-error" />
+        <button id="btn-merge-pick-zip" class="btn btn-secondary" type="button">ZIP…</button>
+        <button id="btn-merge-pick-folder" class="btn btn-secondary" type="button">Folder…</button>
+      </div>
+      <div class="loader-actions modal-actions-flush">
+        <button id="btn-merge-submit" class="btn btn-primary" type="button">Merge package</button>
+      </div>
+
+      <div id="merge-error" class="alert alert-error hidden" role="alert"></div>
+      <div id="merge-success" class="import-banner modal-row hidden" role="status"></div>
+      <div id="merge-progress" class="loader-progress modal-actions-flush hidden">
+        <div class="spinner"></div>
+        <span>Merging packages and recomputing statistics…</span>
+      </div>
+
+      <div id="merge-current-sources" class="suggestions modal-section">
+        <h3>Currently loaded sources</h3>
+        <div id="merge-sources-list" class="suggestions-list"></div>
+      </div>
+
+      <div id="merge-recents-box" class="suggestions modal-section hidden">
+        <h3>Other recent packages</h3>
+        <div id="merge-recents-list" class="suggestions-list"></div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Ignored Words Manager Modal -->
+  <div id="ignored-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="ignored-modal-title">
+    <div class="modal-card">
+      <div class="card-head-row modal-head">
+        <h3 id="ignored-modal-title" class="card-title-flush">Custom ignored words &amp; phrases</h3>
+        <button id="ignored-modal-close" class="btn btn-ghost btn-sm" type="button" aria-label="Close">✕</button>
+      </div>
+      <p class="muted modal-desc">Words or phrases added here are excluded from Most used words and Most used phrases (saved locally across restarts).</p>
+      <div class="input-row modal-row">
         <input id="ignored-add-input" type="text" placeholder="Type a word or phrase to ignore…" />
         <button id="ignored-add-btn" class="btn btn-primary" type="button">Add</button>
       </div>

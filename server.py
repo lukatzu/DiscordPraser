@@ -15,10 +15,9 @@ import gzip
 import html
 import json
 import mimetypes
-import os
 import re
-import sys
 import threading
+import urllib.error
 import urllib.parse
 import urllib.request
 import webbrowser
@@ -45,11 +44,9 @@ class AppState:
         self.store = LocalStore(BASE_DIR)
         self.settings: dict[str, Any] = self.store.load_settings()
         self.package: DiscordPackage | None = None
-        self.loading_error: str | None = None
 
     def load(self, path: str) -> dict[str, Any]:
         with self.lock:
-            self.loading_error = None
             tz = self.settings.get("timezone", "local")
             ignored = self.settings.get("ignored_words", [])
             new_pkg = DiscordPackage(path, tz_spec=tz, ignored_words=ignored)
@@ -269,7 +266,36 @@ UNFURL_ALLOWED_HOSTS = {
     "www.klipy.com",
 }
 _UNFURL_CACHE: dict[str, dict[str, Any]] = {}
+_UNFURL_CACHE_MAX = 2000
 _UNFURL_LOCK = threading.Lock()
+
+
+def _is_http_url(url: str | None) -> bool:
+    if not url:
+        return False
+    parsed = urllib.parse.urlparse(url.strip())
+    return parsed.scheme in ("http", "https") and bool(parsed.netloc)
+
+
+class _SafeRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Only allow redirects to allowed GIF host domains over HTTP(S)."""
+
+    def redirect_request(self, req: Any, fp: Any, code: int, msg: str, headers: Any, newurl: str) -> Any:
+        parsed = urllib.parse.urlparse(newurl)
+        host = (parsed.hostname or "").lower()
+        if parsed.scheme not in ("http", "https") or host not in UNFURL_ALLOWED_HOSTS:
+            raise urllib.error.HTTPError(newurl, code, "Redirect to disallowed host blocked", headers, fp)
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+_UNFURL_OPENER = urllib.request.build_opener(_SafeRedirectHandler())
+
+
+def _cache_unfurl(url: str, result: dict[str, Any]) -> None:
+    with _UNFURL_LOCK:
+        if len(_UNFURL_CACHE) >= _UNFURL_CACHE_MAX:
+            _UNFURL_CACHE.pop(next(iter(_UNFURL_CACHE)))
+        _UNFURL_CACHE[url] = result
 
 
 def _unfurl_gif_url(url: str) -> dict[str, Any]:
@@ -296,8 +322,7 @@ def _unfurl_gif_url(url: str) -> dict[str, Any]:
                 "media_url": f"https://i.giphy.com/media/{gid}/giphy.gif",
                 "media_type": "image",
             }
-            with _UNFURL_LOCK:
-                _UNFURL_CACHE[url] = result
+            _cache_unfurl(url, result)
             return result
 
     def _fetch_html(target: str, ua: str) -> str:
@@ -310,7 +335,7 @@ def _unfurl_gif_url(url: str) -> dict[str, Any]:
                 "Accept-Language": "en-US,en;q=0.9",
             },
         )
-        with urllib.request.urlopen(req, timeout=8) as resp:
+        with _UNFURL_OPENER.open(req, timeout=8) as resp:
             data = resp.read(400_000)
             if resp.headers.get("Content-Encoding", "").lower() == "gzip":
                 try:
@@ -343,9 +368,9 @@ def _unfurl_gif_url(url: str) -> dict[str, Any]:
             or metas.get("twitter:image")
         )
 
-        if image_url and image_url.lower().split("?")[0].endswith((".gif", ".webp")):
+        if _is_http_url(image_url) and image_url.lower().split("?")[0].endswith((".gif", ".webp")):
             return {"ok": True, "url": url, "media_url": image_url, "media_type": "image"}
-        if video_url and any(video_url.lower().split("?")[0].endswith(ext) for ext in (".mp4", ".webm")):
+        if _is_http_url(video_url) and any(video_url.lower().split("?")[0].endswith(ext) for ext in (".mp4", ".webm")):
             return {"ok": True, "url": url, "media_url": video_url, "media_type": "video"}
 
         # Direct CDN URL fallbacks inside HTML / hydrated JSON (Tenor, Klipy, Giphy)
@@ -358,7 +383,7 @@ def _unfurl_gif_url(url: str) -> dict[str, Any]:
             if match:
                 return {"ok": True, "url": url, "media_url": match.group(0), "media_type": mtype}
 
-        if image_url:
+        if _is_http_url(image_url):
             return {"ok": True, "url": url, "media_url": image_url, "media_type": "image"}
         return None
 
@@ -380,8 +405,7 @@ def _unfurl_gif_url(url: str) -> dict[str, Any]:
     if not result.get("ok") and last_err:
         result = {"ok": False, "url": url, "error": last_err}
 
-    with _UNFURL_LOCK:
-        _UNFURL_CACHE[url] = result
+    _cache_unfurl(url, result)
     return result
 
 
@@ -432,11 +456,19 @@ class RequestHandler(BaseHTTPRequestHandler):
         self.wfile.write(data)
 
     def _read_json_body(self) -> dict[str, Any]:
-        length = int(self.headers.get("Content-Length", "0") or "0")
+        try:
+            length = int(self.headers.get("Content-Length", "0") or "0")
+        except ValueError:
+            raise ValueError("Invalid Content-Length header")
         if length <= 0:
             return {}
+        if length > 100 * 1024 * 1024:
+            raise ValueError("Request body exceeds 100 MB limit")
         raw = self.rfile.read(length)
-        return json.loads(raw.decode("utf-8"))
+        data = json.loads(raw.decode("utf-8"))
+        if not isinstance(data, dict):
+            raise ValueError("JSON body must be an object")
+        return data
 
     def _require_pkg(self) -> DiscordPackage | None:
         if STATE.package is None:
@@ -472,7 +504,7 @@ class RequestHandler(BaseHTTPRequestHandler):
         else:
             rel = path.lstrip("/")
             file_path = (STATIC_DIR / rel).resolve()
-            if not str(file_path).startswith(str(STATIC_DIR.resolve())):
+            if not file_path.is_relative_to(STATIC_DIR.resolve()):
                 self.send_error(HTTPStatus.FORBIDDEN)
                 return
 
@@ -492,17 +524,50 @@ class RequestHandler(BaseHTTPRequestHandler):
                 if not pkg_path:
                     self._send_json({"error": "Please provide a path to package.zip or extracted folder."}, status=400)
                     return
-                summary = STATE.load(pkg_path)
+                with STATE.lock:
+                    summary = STATE.load(pkg_path)
+                    settings = dict(STATE.settings)
                 recent_packages = [
                     {"path": p, "exists": Path(p).exists()}
-                    for p in STATE.settings.get("recent_packages", [])
+                    for p in settings.get("recent_packages", [])
                 ]
                 self._send_json({
                     "ok": True,
                     "summary": summary,
-                    "settings": dict(STATE.settings),
+                    "settings": settings,
                     "recent_packages": recent_packages,
                 })
+            except Exception as exc:
+                self._send_json({"error": str(exc)}, status=400)
+            return
+
+        if parsed.path == "/api/merge-package":
+            try:
+                body = self._read_json_body()
+                pkg_path = (body.get("path") or "").strip().strip('"').strip("'")
+                if not pkg_path:
+                    self._send_json({"error": "Please provide a path to package.zip or extracted folder."}, status=400)
+                    return
+                with STATE.lock:
+                    pkg = self._require_pkg()
+                    if pkg is None:
+                        return
+                    res = pkg.merge_package(pkg_path)
+                    if "error" not in res:
+                        merges = STATE.store.load_all_merges(pkg.get_package_key())
+                        if merges:
+                            pkg.apply_persisted_merges(merges)
+                        STATE.settings = STATE.store.add_recent_package(res["source_path"])
+                        res["summary"] = pkg.get_summary()
+                        res["settings"] = dict(STATE.settings)
+                        res["recent_packages"] = [
+                            {"path": p, "exists": Path(p).exists()}
+                            for p in STATE.settings.get("recent_packages", [])
+                        ]
+                if "error" in res:
+                    self._send_json(res, status=400)
+                else:
+                    self._send_json(res)
             except Exception as exc:
                 self._send_json({"error": str(exc)}, status=400)
             return
@@ -703,7 +768,8 @@ class RequestHandler(BaseHTTPRequestHandler):
                     or pkg.account.get("username")
                     or "You"
                 )
-                safe_name = re.sub(r"[^a-zA-Z0-9._-]+", "_", channel["name"]).strip("_") or cid
+                safe_cid = re.sub(r"[^a-zA-Z0-9._-]+", "_", cid).strip("_") or "channel"
+                safe_name = re.sub(r"[^a-zA-Z0-9._-]+", "_", channel["name"]).strip("_") or safe_cid
                 prefix = "dm" if channel["is_dm"] else "channel"
 
                 if fmt == "json":
@@ -721,7 +787,7 @@ class RequestHandler(BaseHTTPRequestHandler):
                         ensure_ascii=False,
                         indent=2,
                     ).encode("utf-8")
-                    filename = f"{prefix}_{safe_name}_{cid}.json"
+                    filename = f"{prefix}_{safe_name}_{safe_cid}.json"
                     ctype = "application/json; charset=utf-8"
                 elif fmt == "html":
                     rows = []
@@ -730,7 +796,11 @@ class RequestHandler(BaseHTTPRequestHandler):
                         ts_disp = format_timestamp_tz(m["timestamp"], pkg.tz_spec)
                         body = html.escape(m["content"]).replace("\n", "<br>")
                         atts = "".join(
-                            f'<div><a href="{html.escape(a)}" target="_blank" rel="noopener">{html.escape(a)}</a></div>'
+                            (
+                                f'<div><a href="{html.escape(a)}" target="_blank" rel="noopener">{html.escape(a)}</a></div>'
+                                if _is_http_url(a)
+                                else f"<div>{html.escape(a)}</div>"
+                            )
                             for a in m["attachments"]
                         )
                         rows.append(
@@ -752,7 +822,7 @@ class RequestHandler(BaseHTTPRequestHandler):
                         f"{''.join(rows)}</body></html>"
                     )
                     payload = doc.encode("utf-8")
-                    filename = f"{prefix}_{safe_name}_{cid}.html"
+                    filename = f"{prefix}_{safe_name}_{safe_cid}.html"
                     ctype = "text/html; charset=utf-8"
                 else:
                     lines = [
@@ -770,7 +840,7 @@ class RequestHandler(BaseHTTPRequestHandler):
                         for a in m["attachments"]:
                             lines.append(f"  [Attachment] {a}")
                     payload = ("\n".join(lines) + "\n").encode("utf-8")
-                    filename = f"{prefix}_{safe_name}_{cid}.txt"
+                    filename = f"{prefix}_{safe_name}_{safe_cid}.txt"
                     ctype = "text/plain; charset=utf-8"
 
                 self.send_response(200)
@@ -844,6 +914,20 @@ class RequestHandler(BaseHTTPRequestHandler):
 
             if path == "/api/activity":
                 self._send_json({"files": pkg.activity_files})
+                return
+
+            if path == "/api/activity/insights":
+                full = qget("full", "0") in ("1", "true", "yes")
+                max_lines = 0 if full else 350_000
+                tz = pkg.tz_spec
+                cache_key = f"{pkg.get_package_key()}_{pkg.get_activity_signature()}_{tz}_{max_lines}"
+                cached = STATE.store.load_activity_cache(cache_key)
+                if cached is not None:
+                    self._send_json({**cached, "cached": True, "elapsed_ms": 0})
+                    return
+                data = pkg.compute_activity_insights(max_lines_per_file=max_lines)
+                STATE.store.save_activity_cache(cache_key, data)
+                self._send_json(data)
                 return
 
             if path == "/api/activity/events":

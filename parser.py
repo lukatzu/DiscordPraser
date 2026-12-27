@@ -178,6 +178,12 @@ class PackageSource:
                 data = f.read(max_bytes) if max_bytes is not None else f.read()
         return data.decode("utf-8", errors="replace")
 
+    def open_binary(self, relpath: str) -> Any:
+        actual = self._file_map[relpath]
+        if self.is_zip and self._zip is not None:
+            return self._zip.open(actual, "r")
+        return open(actual, "rb")
+
     def open_text_lines(self, relpath: str) -> Iterator[str]:
         actual = self._file_map[relpath]
         if self.is_zip and self._zip is not None:
@@ -250,6 +256,28 @@ _BASE_STOP_WORDS = {
 _PHRASE_EDGE_STOP = {
     "the", "and", "or", "of", "to", "a", "an", "ja", "tai", "että", "mutta", "kun", "jos",
 }
+
+
+_DM_NAME_PATTERNS = (
+    re.compile(r"^Yksityisviesti\s+käyttäjän\s+(.+?)\s+kanssa$", re.IGNORECASE),
+    re.compile(r"^Yksityisviesti\s+käyttäjän\s+(.+?)$", re.IGNORECASE),
+    re.compile(r"^Yksityisviesti\s+käyttäjälle\s+(.+?)$", re.IGNORECASE),
+    re.compile(r"^Yksityisviesti\s*[:\-]\s*(.+?)$", re.IGNORECASE),
+    re.compile(r"^Direct\s+Message\s+with\s+(.+?)$", re.IGNORECASE),
+    re.compile(r"^DM\s+with\s+(.+?)$", re.IGNORECASE),
+)
+
+
+def _clean_dm_name(name: str) -> str:
+    cleaned = name.strip()
+    for pat in _DM_NAME_PATTERNS:
+        m = pat.match(cleaned)
+        if m:
+            cleaned = m.group(1).strip()
+            break
+    if cleaned.endswith("#0"):
+        cleaned = cleaned[:-2]
+    return cleaned
 
 
 def _safe_json_loads(text: str) -> Any:
@@ -444,6 +472,8 @@ class DiscordPackage:
 
         # User ID -> display name cache (from account relationships & user.json)
         self.user_directory: dict[str, str] = {}
+        self.extra_sources: list[str] = []
+        self._activity_insights_cache: dict[tuple[str, int], dict[str, Any]] = {}
 
         self._parse_all()
 
@@ -654,14 +684,13 @@ class DiscordPackage:
                 or ""
             )
             is_dm = raw_type in ("1", "3", "DM", "GROUP_DM") or (not guild_id and bool(recipients))
+            if is_dm and name:
+                name = _clean_dm_name(name)
             if not name:
                 if recipient_names:
                     name = ", ".join(recipient_names)
                 else:
                     name = f"Channel {cid}"
-            elif name.startswith("Direct Message with ") and recipient_names:
-                # Keep Discord's index name if it has the username
-                pass
 
             # Parse messages (prefer messages.json, fallback to messages.csv)
             messages: list[dict[str, Any]] = []
@@ -1121,7 +1150,197 @@ class DiscordPackage:
         if channel_id is not None:
             result["channel"] = self.channels[channel_id]
             result["by_author"] = by_author_list
+            result["conversation_insights"] = self._compute_conversation_insights(
+                self.messages_by_channel.get(channel_id, []),
+                self_name=self_name,
+                tz=tz,
+                stop_words=stop_words,
+                custom_ignored=custom_ignored,
+            )
         return result
+
+    def _compute_conversation_insights(
+        self,
+        msgs: list[dict[str, Any]],
+        self_name: str,
+        tz: str,
+        stop_words: set[str],
+        custom_ignored: set[str],
+    ) -> dict[str, Any]:
+        if not msgs:
+            return {"has_two_way": False, "authors": [], "first_message": None, "longest_message": None}
+
+        author_stats: dict[str, dict[str, Any]] = {}
+        author_words: dict[str, Counter[str]] = defaultdict(Counter)
+        author_phrases: dict[str, Counter[str]] = defaultdict(Counter)
+
+        def _get_author(name: str, is_self: bool) -> dict[str, Any]:
+            st = author_stats.get(name)
+            if st is None:
+                st = {
+                    "author": name,
+                    "is_self": is_self,
+                    "count": 0,
+                    "total_chars": 0,
+                    "total_words": 0,
+                    "questions": 0,
+                    "shouting": 0,
+                    "late_night": 0,
+                    "starters": 0,
+                    "reply_times": [],
+                    "bursts": [],
+                }
+                author_stats[name] = st
+            return st
+
+        first_msg: dict[str, Any] | None = None
+        longest_msg: dict[str, Any] | None = None
+
+        prev_author: str | None = None
+        prev_dt: datetime | None = None
+        cur_burst_author: str | None = None
+        cur_burst_len = 0
+        total_conversations = 0
+
+        for m in msgs:
+            is_imp = bool(m.get("imported"))
+            author = str(m.get("author") or self_name) if is_imp else self_name
+            ast = _get_author(author, not is_imp)
+            ast["count"] += 1
+
+            content = m["content"] or ""
+            ts = m["timestamp"]
+            raw_dt = _parse_timestamp(ts) if ts else None
+            local_dt = convert_dt_tz(raw_dt, tz) if raw_dt is not None else None
+            ts_local = local_dt.strftime("%Y-%m-%d %H:%M:%S") if local_dt is not None else ts
+
+            if first_msg is None:
+                first_msg = {
+                    "id": m["id"],
+                    "timestamp_local": ts_local,
+                    "author": author,
+                    "content": content[:180] if content else ("(attachment)" if m["attachments"] else "(empty)"),
+                }
+
+            if content:
+                clen = len(content)
+                ast["total_chars"] += clen
+                if longest_msg is None or clen > longest_msg["length"]:
+                    longest_msg = {
+                        "id": m["id"],
+                        "timestamp_local": ts_local,
+                        "author": author,
+                        "length": clen,
+                        "snippet": content[:200],
+                    }
+                if "?" in content:
+                    ast["questions"] += 1
+                letters = [ch for ch in content if ch.isalpha()]
+                if len(letters) >= 4:
+                    upper_cnt = sum(1 for ch in letters if ch.isupper())
+                    if upper_cnt / len(letters) >= 0.7:
+                        ast["shouting"] += 1
+
+                cleaned = _URL_RE.sub(" ", content) if ("://" in content or "." in content) else content
+                if "<" in cleaned:
+                    cleaned = _DISCORD_TAG_RE.sub(" ", cleaned)
+                low = cleaned.lower()
+                words = _WORD_RE.findall(low)
+                ast["total_words"] += len(words)
+                wc = author_words[author]
+                for w in words:
+                    if w not in stop_words and not w.isdigit() and not w.startswith("http"):
+                        wc[w] += 1
+                pc = author_phrases[author]
+                for seg in _PHRASE_SPLIT_RE.split(low):
+                    toks = [
+                        t for t in _PHRASE_TOKEN_RE.findall(seg)
+                        if (len(t) >= 2 or t in ("i", "a")) and not t.isdigit() and not t.startswith("http")
+                    ]
+                    for i in range(len(toks) - 1):
+                        t1, t2 = toks[i], toks[i + 1]
+                        if t1 in custom_ignored or t2 in custom_ignored:
+                            continue
+                        if t1 in _PHRASE_EDGE_STOP or t2 in _PHRASE_EDGE_STOP:
+                            continue
+                        if t1 not in _BASE_STOP_WORDS or t2 not in _BASE_STOP_WORDS:
+                            ph = f"{t1} {t2}"
+                            if ph not in custom_ignored:
+                                pc[ph] += 1
+
+            if local_dt is not None and 0 <= local_dt.hour < 5:
+                ast["late_night"] += 1
+
+            # Conversation starter (first message or >= 4h silence) & reply time (<= 24h)
+            if raw_dt is not None:
+                if prev_dt is None:
+                    ast["starters"] += 1
+                    total_conversations += 1
+                else:
+                    gap = (raw_dt - prev_dt).total_seconds()
+                    if gap >= 14400:  # 4 hours
+                        ast["starters"] += 1
+                        total_conversations += 1
+                    elif prev_author is not None and author != prev_author and 0 <= gap <= 86400:
+                        ast["reply_times"].append(gap)
+                prev_dt = raw_dt
+
+            # Consecutive burst / double-text tracking
+            if author == cur_burst_author:
+                cur_burst_len += 1
+            else:
+                if cur_burst_author is not None:
+                    author_stats[cur_burst_author]["bursts"].append(cur_burst_len)
+                cur_burst_author = author
+                cur_burst_len = 1
+
+            prev_author = author
+
+        if cur_burst_author is not None:
+            author_stats[cur_burst_author]["bursts"].append(cur_burst_len)
+
+        authors_out = []
+        for ast in sorted(author_stats.values(), key=lambda x: x["count"], reverse=True):
+            cnt = ast["count"]
+            rtimes = sorted(ast["reply_times"])
+            n_r = len(rtimes)
+            med_reply = round(rtimes[n_r // 2], 1) if n_r else None
+            avg_reply = round(sum(rtimes) / n_r, 1) if n_r else None
+            bursts = ast["bursts"]
+            n_b = len(bursts)
+            avg_burst = round(sum(bursts) / n_b, 2) if n_b else 1.0
+            max_burst = max(bursts) if bursts else 1
+            double_pct = round(sum(1 for b in bursts if b >= 2) / n_b * 100, 1) if n_b else 0.0
+            aname = ast["author"]
+            authors_out.append({
+                "author": aname,
+                "is_self": ast["is_self"],
+                "count": cnt,
+                "avg_chars": round(ast["total_chars"] / cnt, 1) if cnt else 0.0,
+                "avg_words": round(ast["total_words"] / cnt, 1) if cnt else 0.0,
+                "questions": ast["questions"],
+                "question_pct": round(ast["questions"] / cnt * 100, 1) if cnt else 0.0,
+                "shouting": ast["shouting"],
+                "late_night_pct": round(ast["late_night"] / cnt * 100, 1) if cnt else 0.0,
+                "conversations_started": ast["starters"],
+                "conversations_started_pct": round(ast["starters"] / total_conversations * 100, 1) if total_conversations else 0.0,
+                "median_reply_sec": med_reply,
+                "avg_reply_sec": avg_reply,
+                "reply_samples": n_r,
+                "avg_burst": avg_burst,
+                "max_burst": max_burst,
+                "double_text_pct": double_pct,
+                "top_words": author_words[aname].most_common(12),
+                "top_phrases": [p for p in author_phrases[aname].most_common(10) if p[1] >= 2] or author_phrases[aname].most_common(6),
+            })
+
+        return {
+            "has_two_way": len(authors_out) >= 2,
+            "total_conversations": total_conversations,
+            "first_message": first_msg,
+            "longest_message": longest_msg,
+            "authors": authors_out,
+        }
 
     # --- Query methods for the API ---
 
@@ -1129,6 +1348,7 @@ class DiscordPackage:
         stats = self.stats if year is None else self.compute_stats(year=year)
         return {
             "source_path": self.source_path,
+            "merged_sources": [self.source_path, *self.extra_sources],
             "package_key": self.get_package_key(),
             "is_zip": self.is_zip,
             "sections": self.sections,
@@ -1200,9 +1420,9 @@ class DiscordPackage:
             for m in msgs:
                 if has_attachments and not m["attachments"]:
                     continue
-                if date_from and m["timestamp"] < date_from:
+                if date_from and m["timestamp"][:10] < date_from:
                     continue
-                if date_to and m["timestamp"] > (date_to + " 23:59:59"):
+                if date_to and m["timestamp"][:10] > date_to:
                     continue
                 if q and q not in m["content"].lower() and not any(q in a.lower() for a in m["attachments"]):
                     continue
@@ -1317,7 +1537,7 @@ class DiscordPackage:
         default_author = (
             author_name.strip()
             or (channel["recipient_names"][0] if channel.get("recipient_names") else "")
-            or channel["name"].replace("Direct Message with ", "").strip()
+            or _clean_dm_name(channel["name"])
             or "Friend"
         )
 
@@ -1460,9 +1680,9 @@ class DiscordPackage:
             for m in msgs:
                 if has_attachments and not m["attachments"]:
                     continue
-                if date_from and m["timestamp"] < date_from:
+                if date_from and m["timestamp"][:10] < date_from:
                     continue
-                if date_to and m["timestamp"] > (date_to + " 23:59:59"):
+                if date_to and m["timestamp"][:10] > date_to:
                     continue
                 if q:
                     if q not in m["content"].lower() and not any(q in a.lower() for a in m["attachments"]):
@@ -1530,9 +1750,9 @@ class DiscordPackage:
 
             for m in msgs:
                 ts = m["timestamp"]
-                if date_from and ts < date_from:
+                if date_from and ts[:10] < date_from:
                     continue
-                if date_to and ts > (date_to + " 23:59:59"):
+                if date_to and ts[:10] > date_to:
                     continue
 
                 seen_urls: set[str] = set()
@@ -1619,6 +1839,143 @@ class DiscordPackage:
                 elif isinstance(parsed, dict):
                     detail["audit_log"] = parsed
         return detail
+
+    def merge_package(self, other_path: str | Path) -> dict[str, Any]:
+        """Merge another Discord Data Package (.zip or folder) into this loaded package."""
+        resolved = str(Path(other_path).resolve())
+        existing_sources = {self.source_path.lower(), *(p.lower() for p in self.extra_sources)}
+        if resolved.lower() in existing_sources:
+            return {"error": "This package is already loaded or merged."}
+
+        other = DiscordPackage(other_path, tz_spec=self.tz_spec, ignored_words=self.ignored_words)
+        added_messages = 0
+        skipped_messages = 0
+        added_channels = 0
+        added_servers = 0
+
+        try:
+            # 1. Merge user directory
+            for uid, uname in other.user_directory.items():
+                if uid and uname and uid not in self.user_directory:
+                    self.user_directory[uid] = uname
+
+            # 2. Merge servers
+            for sid, srv in other.servers.items():
+                if sid not in self.servers:
+                    self.servers[sid] = {
+                        **srv,
+                        "files": [],  # Avoid dangling references after other.close()
+                        "message_count": 0,
+                        "channel_count": 0,
+                    }
+                    added_servers += 1
+
+            # 3. Merge channels & messages (deduplicated)
+            for cid, other_ch in other.channels.items():
+                other_msgs = other.messages_by_channel.get(cid, [])
+                if cid not in self.channels:
+                    self.channels[cid] = dict(other_ch)
+                    self.messages_by_channel[cid] = [dict(m) for m in other_msgs]
+                    added_channels += 1
+                    added_messages += len(other_msgs)
+                else:
+                    ch = self.channels[cid]
+                    existing = self.messages_by_channel.get(cid, [])
+                    existing_ids = {m["id"] for m in existing if m.get("id")}
+                    existing_sigs = {
+                        (m["timestamp"], m["content"], m.get("author", ""))
+                        for m in existing
+                    }
+                    ch_added = 0
+                    for m in other_msgs:
+                        mid = m.get("id") or ""
+                        if mid and mid in existing_ids:
+                            skipped_messages += 1
+                            continue
+                        sig = (m["timestamp"], m["content"], m.get("author", ""))
+                        if not mid and sig in existing_sigs:
+                            skipped_messages += 1
+                            continue
+                        existing.append(dict(m))
+                        if mid:
+                            existing_ids.add(mid)
+                        existing_sigs.add(sig)
+                        ch_added += 1
+                        added_messages += 1
+
+                    if ch_added:
+                        existing.sort(key=lambda x: x["timestamp"])
+                        self.messages_by_channel[cid] = existing
+                        ch["message_count"] = len(existing)
+                        ch["imported_count"] = sum(1 for x in existing if x.get("imported"))
+                        ch["attachment_count"] = sum(len(x["attachments"]) for x in existing)
+                        ch["first_timestamp"] = existing[0]["timestamp"]
+                        ch["last_timestamp"] = existing[-1]["timestamp"]
+                    if ch["name"].startswith("Channel ") and not other_ch["name"].startswith("Channel "):
+                        ch["name"] = other_ch["name"]
+
+            # 4. Recompute server message/channel counts cleanly
+            for srv in self.servers.values():
+                srv["message_count"] = 0
+                srv["channel_count"] = 0
+            for ch in self.channels.values():
+                gid = ch.get("guild_id")
+                if gid and gid in self.servers:
+                    self.servers[gid]["message_count"] += ch["message_count"]
+                    self.servers[gid]["channel_count"] += 1
+
+            # 5. Merge support tickets (deduplicate by id)
+            existing_tids = {str(t.get("id")) for t in self.support_tickets if isinstance(t, dict) and t.get("id")}
+            for t in other.support_tickets:
+                tid = str(t.get("id")) if isinstance(t, dict) and t.get("id") else ""
+                if tid and tid in existing_tids:
+                    continue
+                self.support_tickets.append(t)
+                if tid:
+                    existing_tids.add(tid)
+
+            self.extra_sources.append(other.source_path)
+            self._activity_insights_cache.clear()
+            self._compute_stats()
+        finally:
+            other.close()
+
+        return {
+            "ok": True,
+            "source_path": resolved,
+            "added_messages": added_messages,
+            "skipped_messages": skipped_messages,
+            "added_channels": added_channels,
+            "added_servers": added_servers,
+            "merged_sources": [self.source_path, *self.extra_sources],
+            "summary": self.get_summary(),
+        }
+
+    def get_activity_signature(self) -> str:
+        raw = "|".join(f"{f['path']}:{f['size']}" for f in sorted(self.activity_files, key=lambda x: x["path"]))
+        return hashlib.sha256(raw.encode("utf-8", errors="ignore")).hexdigest()[:20]
+
+    def compute_activity_insights(
+        self,
+        max_lines_per_file: int = 350_000,
+        tz_spec: str | None = None,
+    ) -> dict[str, Any]:
+        """Stream Activity NDJSON logs into visual insights (uses native C if compiled, else fast byte scanner)."""
+        from telemetry_accel import compute_activity_insights_fast
+
+        tz = tz_spec if tz_spec is not None else self.tz_spec
+        cache_key = (tz, max_lines_per_file)
+        if cache_key in self._activity_insights_cache:
+            return self._activity_insights_cache[cache_key]
+
+        insights = compute_activity_insights_fast(
+            self.source,
+            self.activity_files,
+            tz_spec=tz,
+            max_lines_per_file=max_lines_per_file,
+        )
+        self._activity_insights_cache[cache_key] = insights
+        return insights
 
     def read_activity_events(
         self, relpath: str, offset: int = 0, limit: int = 50, event_filter: str = ""

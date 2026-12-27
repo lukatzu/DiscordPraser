@@ -7,21 +7,21 @@ persisted merged/imported DM messages inside DiscordPraser/.discordpraser_data/.
 from __future__ import annotations
 
 import json
+import os
 import re
 from pathlib import Path
 from typing import Any
 
 
-DEFAULT_SETTINGS: dict[str, Any] = {
-    "recent_packages": [],
-    "timezone": "local",
-    "ignored_words": [],
-}
-
-
 def _safe_key(value: str) -> str:
-    cleaned = re.sub(r"[^a-zA-Z0-9._-]+", "_", value.strip()).strip("_")
+    cleaned = re.sub(r"[^a-zA-Z0-9_-]+", "_", value.strip()).strip("_")
     return cleaned or "default"
+
+
+def _atomic_write_text(path: Path, text: str) -> None:
+    tmp = path.with_suffix(path.suffix + ".tmp")
+    tmp.write_text(text, encoding="utf-8")
+    os.replace(tmp, path)
 
 
 class LocalStore:
@@ -32,10 +32,12 @@ class LocalStore:
         self.data_dir = root / ".discordpraser_data"
         self.settings_path = self.data_dir / "settings.json"
         self.merges_dir = self.data_dir / "merges"
+        self.activity_cache_dir = self.data_dir / "activity_cache"
 
     def _ensure_dirs(self) -> None:
         self.data_dir.mkdir(parents=True, exist_ok=True)
         self.merges_dir.mkdir(parents=True, exist_ok=True)
+        self.activity_cache_dir.mkdir(parents=True, exist_ok=True)
 
     def load_settings(self) -> dict[str, Any]:
         settings = {
@@ -77,9 +79,9 @@ class LocalStore:
                 if isinstance(w, str) and w.strip()
             }),
         }
-        self.settings_path.write_text(
+        _atomic_write_text(
+            self.settings_path,
             json.dumps(normalized, ensure_ascii=False, indent=2),
-            encoding="utf-8",
         )
         return normalized
 
@@ -137,7 +139,7 @@ class LocalStore:
             "channel_id": channel_id,
             "messages": imported_messages,
         }
-        target.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+        _atomic_write_text(target, json.dumps(payload, ensure_ascii=False))
 
     def clear_channel_merges(self, pkg_key: str, channel_id: str) -> None:
         target = self._merge_file(pkg_key, channel_id)
@@ -158,3 +160,23 @@ class LocalStore:
             except Exception:
                 continue
         return result
+
+    # --- Activity Insights Disk Cache ---
+
+    def _activity_cache_file(self, cache_key: str) -> Path:
+        return self.activity_cache_dir / f"{_safe_key(cache_key)}.json"
+
+    def load_activity_cache(self, cache_key: str) -> dict[str, Any] | None:
+        target = self._activity_cache_file(cache_key)
+        if not target.is_file():
+            return None
+        try:
+            data = json.loads(target.read_text(encoding="utf-8"))
+            return data if isinstance(data, dict) else None
+        except Exception:
+            return None
+
+    def save_activity_cache(self, cache_key: str, data: dict[str, Any]) -> None:
+        self._ensure_dirs()
+        target = self._activity_cache_file(cache_key)
+        _atomic_write_text(target, json.dumps(data, ensure_ascii=False))

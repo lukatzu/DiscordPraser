@@ -5,5 +5,12 @@ package/
 .venv/
 venv/
 .discordpraser_data/
+native/*.dll
+native/*.so
+native/*.dylib
+native/*.lib
+native/*.exp
+native/*.obj
+native/*.pdb
 .DS_Store
 Thumbs.db

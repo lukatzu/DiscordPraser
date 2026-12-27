@@ -32,6 +32,8 @@ const state = {
   gmediaTotal: 0,
   servers: [],
   activeServerId: null,
+  activityMode: "insights",
+  activityInsights: null,
   activityFiles: [],
   activeActivityFile: null,
   activityOffset: 0,
@@ -50,6 +52,11 @@ function esc(str) {
     .replace(/"/g, "&quot;");
 }
 
+function safeHttpUrl(url) {
+  const s = String(url || "").trim();
+  return /^https?:\/\//i.test(s) ? s : "";
+}
+
 function fmtNum(n) {
   return Number(n || 0).toLocaleString();
 }
@@ -59,6 +66,19 @@ function fmtBytes(bytes) {
   if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
   if (bytes < 1024 * 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
   return `${(bytes / (1024 * 1024 * 1024)).toFixed(2)} GB`;
+}
+
+function fmtDuration(seconds) {
+  if (seconds === null || seconds === undefined || !Number.isFinite(Number(seconds))) return "—";
+  const s = Math.max(0, Math.round(Number(seconds)));
+  if (s < 60) return `${s}s`;
+  const m = Math.floor(s / 60);
+  const remS = s % 60;
+  if (m < 60) return remS ? `${m}m ${remS}s` : `${m}m`;
+  const h = Math.floor(m / 60);
+  const remM = m % 60;
+  if (h < 48) return remM ? `${h}h ${remM}m` : `${h}h`;
+  return `${(s / 3600).toFixed(1)} hrs`;
 }
 
 function tzDisplayLabel() {
@@ -137,7 +157,7 @@ function renderMessageContent(text, query) {
     return `\uE000${idx}\uE001`;
   };
 
-  let src = String(text);
+  let src = String(text).replace(/[\uE000\uE001]/g, "");
 
   // 1. Fenced code blocks ```lang\n...\n```
   src = src.replace(/```(?:[a-zA-Z0-9_+-]+\n)?([\s\S]*?)```/g, (_, code) => {
@@ -166,7 +186,7 @@ function renderMessageContent(text, query) {
     const ext = anim ? "gif" : "webp";
     const url = `https://cdn.discordapp.com/emojis/${id}.${ext}?size=48`;
     return hold(
-      `<img class="inline-emoji" src="${esc(url)}" alt=":${esc(name)}:" title=":${esc(name)}:" loading="lazy" referrerpolicy="no-referrer" data-emoji-name="${esc(name)}" />`
+      `<img class="inline-emoji" src="${esc(url)}" width="22" height="22" alt=":${esc(name)}:" title=":${esc(name)}:" loading="lazy" referrerpolicy="no-referrer" data-emoji-name="${esc(name)}" />`
     );
   });
 
@@ -217,7 +237,12 @@ function renderMessageContent(text, query) {
 
 async function api(url, opts = {}) {
   const res = await fetch(url, opts);
-  const data = await res.json();
+  let data;
+  try {
+    data = await res.json();
+  } catch (_) {
+    throw new Error(`Server returned HTTP ${res.status} without valid JSON. Check that the local server is still running.`);
+  }
   if (!res.ok || data.error) {
     throw new Error(data.error || `Request failed (${res.status})`);
   }
@@ -334,13 +359,16 @@ function renderSuggestions(paths) {
 
 function showLoaderError(msg) {
   const el = $("#loader-error");
+  const inp = $("#pkg-path-input");
   if (!msg) {
     el.classList.add("hidden");
     el.textContent = "";
+    if (inp) inp.removeAttribute("aria-invalid");
     return;
   }
   el.textContent = msg;
   el.classList.remove("hidden");
+  if (inp) inp.setAttribute("aria-invalid", "true");
 }
 
 async function loadPackage(path) {
@@ -380,6 +408,7 @@ function onPackageLoaded(summary) {
   state.activeChannelId = null;
   state.activeServerId = null;
   state.activeActivityFile = null;
+  state.activityInsights = null;
   state.chatMode = "chat";
 
   $("#loader-screen").classList.add("hidden");
@@ -401,6 +430,17 @@ function onPackageLoaded(summary) {
 
   $("#badge-channels").textContent = fmtNum(summary.counts.channels);
   $("#badge-servers").textContent = fmtNum(summary.counts.servers);
+
+  // Clear stale views from any previously loaded package
+  $("#chat-title").textContent = "Select a channel";
+  $("#chat-meta").textContent = "Pick a DM or server channel on the left to browse messages.";
+  $("#channel-header-actions").classList.add("hidden");
+  $("#chat-messages").innerHTML = '<div class="empty-state">Choose a channel from the left sidebar.</div>';
+  $("#chat-pagination").classList.add("hidden");
+  $("#gsearch-results").innerHTML = "";
+  $("#gsearch-meta").textContent = "";
+  $("#gsearch-pagination").classList.add("hidden");
+  $("#server-detail").innerHTML = '<div class="empty-state">Select a server to inspect its channels and audit logs.</div>';
 
   renderOverview(summary);
   switchView("overview");
@@ -433,14 +473,33 @@ async function updateSettingsAndRefresh(patch) {
     if ($("#view-search").classList.contains("active") && $("#gsearch-results").children.length) {
       runGlobalSearch();
     }
+    if (state.loadedTabs.has("activity") && $("#view-activity").classList.contains("active")) {
+      loadActivityInsights(false);
+    }
   }
 }
 
 /* ==================== Navigation ==================== */
 
+const MORE_VIEWS = new Set(["account", "ads", "tickets", "files"]);
+
+function setNavMoreOpen(open) {
+  const menu = $("#nav-more-menu");
+  const toggle = $("#nav-more-toggle");
+  const caret = $("#nav-more-caret");
+  if (!menu || !toggle) return;
+  menu.classList.toggle("hidden", !open);
+  toggle.setAttribute("aria-expanded", String(open));
+  if (caret) caret.textContent = open ? "▾" : "▸";
+}
+
 function switchView(viewName) {
   $$(".nav-item").forEach((b) => b.classList.toggle("active", b.dataset.view === viewName));
   $$(".view").forEach((v) => v.classList.toggle("active", v.id === `view-${viewName}`));
+  const inMore = MORE_VIEWS.has(viewName);
+  const moreToggle = $("#nav-more-toggle");
+  if (moreToggle) moreToggle.classList.toggle("has-active", inMore);
+  if (inMore) setNavMoreOpen(true);
 
   if (!state.loadedTabs.has(viewName)) {
     state.loadedTabs.add(viewName);
@@ -449,7 +508,10 @@ function switchView(viewName) {
     if (viewName === "servers") loadServers();
     if (viewName === "account") loadAccount();
     if (viewName === "ads") loadAds();
-    if (viewName === "activity") loadActivityFiles();
+    if (viewName === "activity") {
+      setActivityMode(state.activityMode || "insights");
+      loadActivityFiles();
+    }
     if (viewName === "tickets") loadTickets();
     if (viewName === "files") loadRawFiles();
   }
@@ -469,12 +531,12 @@ function jumpToGlobalSearch(query, extra = {}) {
 /* ==================== Overview & Stats ==================== */
 
 function renderOverview(summary) {
-  $("#overview-source").textContent = summary.source_path;
-
-  const sectionEntries = Object.entries(summary.sections || {});
-  $("#overview-sections").innerHTML = sectionEntries
-    .map(([key, folder]) => `<span class="pill pill-accent">${esc(folder)} (${esc(key)})</span>`)
-    .join("");
+  const sources = summary.merged_sources || [summary.source_path];
+  const extraCount = sources.length - 1;
+  $("#overview-source").textContent =
+    extraCount > 0
+      ? `${summary.source_path} (+ ${extraCount} merged package${extraCount > 1 ? "s" : ""})`
+      : summary.source_path;
 
   const st = summary.stats || {};
   const yearSel = $("#overview-year-select");
@@ -496,9 +558,9 @@ async function loadOverviewForYear(yearStr) {
   renderOverviewStats(st);
 }
 
-function renderBarChart(container, items, labelFn, titleFn) {
-  if (!items || !items.length) {
-    container.innerHTML = '<div class="empty-state">No timestamped messages.</div>';
+function renderBarChart(container, items, labelFn, titleFn, emptyText = "No timestamped messages.") {
+  if (!items || !items.length || items.every((x) => !x.value)) {
+    container.innerHTML = `<div class="empty-state">${esc(emptyText)}</div>`;
     return;
   }
   const maxVal = Math.max(1, ...items.map((x) => x.value));
@@ -645,7 +707,7 @@ function renderEmojiPills(container, emojis) {
       if (e.is_custom && e.id) {
         const ext = e.animated ? "gif" : "webp";
         const url = `https://cdn.discordapp.com/emojis/${e.id}.${ext}?size=48`;
-        iconHtml = `<img class="emoji-pill-img" src="${esc(url)}" alt="${esc(e.label)}" loading="lazy" referrerpolicy="no-referrer" data-emoji-name="${esc(e.name)}" /> <span>${esc(e.label)}</span>`;
+        iconHtml = `<img class="emoji-pill-img" src="${esc(url)}" width="18" height="18" alt="${esc(e.label)}" loading="lazy" referrerpolicy="no-referrer" data-emoji-name="${esc(e.name)}" /> <span>${esc(e.label)}</span>`;
         searchTerm = `:${e.name}:`;
       }
       return `
@@ -697,7 +759,7 @@ function renderOverviewStats(st) {
       sub: `${fmtNum(st.dm_messages)} DMs · ${fmtNum(st.server_messages)} Servers`,
     },
     { label: "Channels", value: fmtNum(st.total_channels), sub: st.year ? `Active in ${st.year}` : "With exported messages" },
-    { label: "Servers", value: fmtNum(st.total_servers), sub: st.year ? `Active in ${st.year}` : "In Palvelimet / Servers" },
+    { label: "Servers", value: fmtNum(st.total_servers), sub: st.year ? `Active in ${st.year}` : "In Servers" },
     {
       label: "Attachments & Links",
       value: fmtNum(st.total_attachments),
@@ -743,7 +805,7 @@ function renderOverviewStats(st) {
   );
 
   // Hourly chart
-  $("#hourly-chart-title").textContent = `Activity by Hour of Day (${tzDisplayLabel()})`;
+  $("#hourly-chart-title").textContent = `Activity by hour of day (${tzDisplayLabel()})`;
   renderBarChart(
     $("#chart-hourly"),
     (st.by_hour || []).map((cnt, hr) => ({ key: hr, value: cnt })),
@@ -928,7 +990,12 @@ async function selectChannel(cid) {
 async function jumpToChannel(cid) {
   switchView("messages");
   if (!state.channels.length) await loadChannels();
-  setChatMode("chat");
+  state.chatMode = "chat";
+  $$("#chat-mode-tabs .seg-btn").forEach((b) => b.classList.toggle("active", b.dataset.mode === "chat"));
+  $("#chat-controls-bar").classList.remove("hidden");
+  $("#chat-messages").classList.remove("hidden");
+  $("#channel-media-pane").classList.add("hidden");
+  $("#channel-stats-pane").classList.add("hidden");
   await selectChannel(cid);
 }
 
@@ -1122,7 +1189,7 @@ function renderChannelStats(pane, st) {
   const authorSection =
     authors.length > 1
       ? `
-      <div class="card">
+      <div class="card" style="margin-bottom:0;">
         <h3>Message Breakdown by Author</h3>
         <div class="author-bar">
           ${authors
@@ -1147,6 +1214,121 @@ function renderChannelStats(pane, st) {
       </div>`
       : "";
 
+  // Fun Conversation & Two-Way DM Insights
+  const ci = st.conversation_insights || {};
+  const ciAuthors = ci.authors || [];
+  const firstMsg = ci.first_message;
+  const longestMsg = ci.longest_message;
+
+  const milestonesHtml =
+    firstMsg || longestMsg
+      ? `
+      <div class="insight-pair-grid">
+        ${
+          firstMsg
+            ? `<div class="milestone-card">
+                <div class="card-head-row">
+                  <span class="stat-label">First Message Ever</span>
+                  ${
+                    firstMsg.id
+                      ? `<button class="msg-jump-btn" type="button" data-ci-jump="${esc(firstMsg.id)}">Jump →</button>`
+                      : ""
+                  }
+                </div>
+                <div class="muted" style="font-size:12px;"><strong>${esc(firstMsg.author)}</strong> · ${esc(firstMsg.timestamp_local)}</div>
+                <div class="milestone-snippet">${esc(firstMsg.content)}</div>
+              </div>`
+            : ""
+        }
+        ${
+          longestMsg
+            ? `<div class="milestone-card">
+                <div class="card-head-row">
+                  <span class="stat-label">Longest Message (${fmtNum(longestMsg.length)} chars)</span>
+                  ${
+                    longestMsg.id
+                      ? `<button class="msg-jump-btn" type="button" data-ci-jump="${esc(longestMsg.id)}">Jump →</button>`
+                      : ""
+                  }
+                </div>
+                <div class="muted" style="font-size:12px;"><strong>${esc(longestMsg.author)}</strong> · ${esc(longestMsg.timestamp_local)}</div>
+                <div class="milestone-snippet">${esc(longestMsg.snippet)}${longestMsg.length > 200 ? "…" : ""}</div>
+              </div>`
+            : ""
+        }
+      </div>`
+      : "";
+
+  const renderMetricTile = (title, valueFn) => `
+    <div class="h2h-metric">
+      <div class="h2h-metric-title">${esc(title)}</div>
+      ${ciAuthors
+        .map(
+          (a, i) => `
+        <div class="h2h-line">
+          <span><span class="author-dot" style="background:${palette[i % palette.length]}"></span>${esc(a.author)}</span>
+          <span class="h2h-val">${esc(valueFn(a))}</span>
+        </div>`
+        )
+        .join("")}
+    </div>`;
+
+  let funInsightsSection = "";
+  if (ci.has_two_way) {
+    funInsightsSection = `
+      <div class="card" style="margin-bottom:0;">
+        <h3>Two-Way Conversation Insights</h3>
+        <div class="h2h-grid">
+          ${renderMetricTile("Conversation Starters (≥4h gap)", (a) => `${fmtNum(a.conversations_started)} (${a.conversations_started_pct}%)`)}
+          ${renderMetricTile("Median Reply Time", (a) => (a.reply_samples ? fmtDuration(a.median_reply_sec) : "—"))}
+          ${renderMetricTile("Average Reply Time", (a) => (a.reply_samples ? fmtDuration(a.avg_reply_sec) : "—"))}
+          ${renderMetricTile("Avg Message Length", (a) => `${a.avg_words} words · ${a.avg_chars} ch`)}
+          ${renderMetricTile("Double-Text Rate & Max Streak", (a) => `${a.double_text_pct}% · max ${a.max_burst}`)}
+          ${renderMetricTile("Questions Asked (?)", (a) => `${fmtNum(a.questions)} (${a.question_pct}%)`)}
+          ${renderMetricTile("Night Owl (00:00–05:00)", (a) => `${a.late_night_pct}%`)}
+          ${renderMetricTile("ALL-CAPS Shouting", (a) => `${fmtNum(a.shouting)} msgs`)}
+        </div>
+      </div>
+      <div class="card" style="margin-bottom:0;">
+        <h3>Signature Words &amp; Phrases by Person</h3>
+        <div class="author-compare-grid">
+          ${ciAuthors
+            .slice(0, 4)
+            .map(
+              (a, i) => `
+            <div class="author-compare-col">
+              <h4><span class="author-dot" style="background:${palette[i % palette.length]}"></span>${esc(a.author)}</h4>
+              <div class="sub-label">Top words</div>
+              <div class="pill-row modal-row" data-author-words="${i}"></div>
+              <div class="sub-label">Top phrases</div>
+              <div class="pill-row" data-author-phrases="${i}"></div>
+            </div>`
+            )
+            .join("")}
+        </div>
+      </div>`;
+  } else if (ciAuthors.length === 1) {
+    const a = ciAuthors[0];
+    funInsightsSection = `
+      <div class="card" style="margin-bottom:0;">
+        <h3>Messaging Style Insights</h3>
+        <div class="h2h-grid">
+          <div class="h2h-metric"><div class="h2h-metric-title">Avg Message Length</div><div class="h2h-val">${a.avg_words} words · ${a.avg_chars} chars</div></div>
+          <div class="h2h-metric"><div class="h2h-metric-title">Questions Asked (?)</div><div class="h2h-val">${fmtNum(a.questions)} (${a.question_pct}%)</div></div>
+          <div class="h2h-metric"><div class="h2h-metric-title">Night Owl (00:00–05:00)</div><div class="h2h-val">${a.late_night_pct}%</div></div>
+          <div class="h2h-metric"><div class="h2h-metric-title">ALL-CAPS Shouting</div><div class="h2h-val">${fmtNum(a.shouting)} msgs</div></div>
+        </div>
+      </div>
+      ${
+        st.channel?.is_dm
+          ? `<div class="tip-banner">
+              <span>Import your friend's DM export to see <strong>Two-Way Insights</strong> (reply speed, conversation starters, double-text rate, and side-by-side signature phrases).</span>
+              <button class="btn btn-primary btn-sm" type="button" id="btn-stats-import-dm">Import / Merge</button>
+            </div>`
+          : ""
+      }`;
+  }
+
   pane.innerHTML = `
     <div class="stats-grid" style="margin-bottom:0;">
       ${cards
@@ -1160,7 +1342,9 @@ function renderChannelStats(pane, st) {
         )
         .join("")}
     </div>
+    ${milestonesHtml}
     ${authorSection}
+    ${funInsightsSection}
     <div class="charts-grid" style="margin-bottom:0;">
       <div class="card" style="margin-bottom:0;">
         <h3>Messages Over Time (Monthly)</h3>
@@ -1195,6 +1379,22 @@ function renderChannelStats(pane, st) {
         <div id="ch-stat-domains" class="pill-row"></div>
       </div>
     </div>`;
+
+  pane.querySelectorAll("[data-ci-jump]").forEach((btn) => {
+    btn.addEventListener("click", () => jumpToMessage(state.activeChannelId, btn.dataset.ciJump));
+  });
+  const tipImportBtn = pane.querySelector("#btn-stats-import-dm");
+  if (tipImportBtn) {
+    tipImportBtn.addEventListener("click", () => $("#btn-import-dm").click());
+  }
+  if (ci.has_two_way) {
+    ciAuthors.slice(0, 4).forEach((a, i) => {
+      const wBox = pane.querySelector(`[data-author-words="${i}"]`);
+      const pBox = pane.querySelector(`[data-author-phrases="${i}"]`);
+      if (wBox) renderWordOrPhrasePills(wBox, a.top_words, false);
+      if (pBox) renderWordOrPhrasePills(pBox, a.top_phrases, false);
+    });
+  }
 
   renderBarChart(
     pane.querySelector("#ch-stat-monthly"),
@@ -1245,30 +1445,32 @@ function renderGalleryTypeTabs(container, counts, activeType, onSelect) {
 }
 
 function renderGalleryCard(item, showChannel) {
+  const safeUrl = safeHttpUrl(item.url);
+  if (!safeUrl) return "";
   let previewHtml = "";
   if (item.media_type === "image" || (item.media_type === "gif" && !item.needs_unfurl)) {
     previewHtml = `
       <div class="media-item">
-        <img class="media-img" src="${esc(item.url)}" alt="${esc(item.filename)}" loading="lazy" referrerpolicy="no-referrer" data-lightbox="${esc(item.url)}" data-fallback-name="${esc(item.filename)}" />
+        <img class="media-img" src="${esc(safeUrl)}" alt="${esc(item.filename)}" loading="lazy" referrerpolicy="no-referrer" data-lightbox="${esc(safeUrl)}" data-fallback-name="${esc(item.filename)}" />
       </div>`;
   } else if (item.media_type === "gif" && item.needs_unfurl) {
     previewHtml = `
-      <div class="media-item gif-unfurl" data-unfurl-url="${esc(item.url)}">
-        <div class="gif-placeholder">🎞️ Loading GIF…</div>
+      <div class="media-item gif-unfurl" data-unfurl-url="${esc(safeUrl)}">
+        <div class="gif-placeholder">Loading GIF…</div>
       </div>`;
   } else if (item.media_type === "video") {
-    previewHtml = `<video class="media-video" src="${esc(item.url)}" controls preload="metadata" referrerpolicy="no-referrer"></video>`;
+    previewHtml = `<video class="media-video" src="${esc(safeUrl)}" controls preload="metadata" referrerpolicy="no-referrer"></video>`;
   } else if (item.media_type === "audio") {
     previewHtml = `
       <div class="gallery-preview-icon">
-        <span class="g-emoji">🎵</span>
-        <audio class="media-audio" src="${esc(item.url)}" controls preload="metadata" style="max-width:210px;"></audio>
+        <span class="pill">AUDIO</span>
+        <audio class="media-audio" src="${esc(safeUrl)}" controls preload="metadata" style="max-width:210px;"></audio>
       </div>`;
   } else {
-    const emoji = item.media_type === "file" ? "📎" : "🔗";
+    const tag = item.media_type === "file" ? "FILE" : "LINK";
     previewHtml = `
-      <a class="gallery-preview-icon" href="${esc(item.url)}" target="_blank" rel="noopener noreferrer">
-        <span class="g-emoji">${emoji}</span>
+      <a class="gallery-preview-icon" href="${esc(safeUrl)}" target="_blank" rel="noopener noreferrer">
+        <span class="pill">${tag}</span>
         <span class="g-domain">${esc(item.domain || item.filename)}</span>
       </a>`;
   }
@@ -1281,7 +1483,7 @@ function renderGalleryCard(item, showChannel) {
     <div class="gallery-card">
       <div class="gallery-preview">${previewHtml}</div>
       <div class="gallery-meta">
-        <a class="gallery-title" href="${esc(item.url)}" target="_blank" rel="noopener noreferrer" title="${esc(item.url)}">${esc(item.filename || item.domain || item.url)}</a>
+        <a class="gallery-title" href="${esc(safeUrl)}" target="_blank" rel="noopener noreferrer" title="${esc(safeUrl)}">${esc(item.filename || item.domain || safeUrl)}</a>
         <div class="gallery-snippet" title="${esc(item.content_snippet)}">${esc(chLabel)} · ${esc((item.timestamp_local || item.timestamp).slice(0, 16))}</div>
         <div class="gallery-footer">
           <span>${esc(item.domain || item.media_type)}</span>
@@ -1407,29 +1609,31 @@ function getUrlPathAndName(url) {
 }
 
 function renderDirectMedia(url) {
-  const { pathname, filename } = getUrlPathAndName(url);
+  const safeUrl = safeHttpUrl(url);
+  if (!safeUrl) return `<span class="att-link">${esc(url)}</span>`;
+  const { pathname, filename } = getUrlPathAndName(safeUrl);
   if (IMAGE_EXTS.test(pathname)) {
     return `
       <div class="media-item">
-        <img class="media-img" src="${esc(url)}" alt="${esc(filename)}" loading="lazy" referrerpolicy="no-referrer" data-lightbox="${esc(url)}" data-fallback-name="${esc(filename)}" />
-        <a class="media-caption" href="${esc(url)}" target="_blank" rel="noopener noreferrer">${esc(filename)}</a>
+        <img class="media-img" src="${esc(safeUrl)}" alt="${esc(filename)}" loading="lazy" referrerpolicy="no-referrer" data-lightbox="${esc(safeUrl)}" data-fallback-name="${esc(filename)}" />
+        <a class="media-caption" href="${esc(safeUrl)}" target="_blank" rel="noopener noreferrer">${esc(filename)}</a>
       </div>`;
   }
   if (VIDEO_EXTS.test(pathname)) {
     return `
       <div class="media-item">
-        <video class="media-video" src="${esc(url)}" controls preload="metadata" referrerpolicy="no-referrer"></video>
-        <a class="media-caption" href="${esc(url)}" target="_blank" rel="noopener noreferrer">${esc(filename)}</a>
+        <video class="media-video" src="${esc(safeUrl)}" controls preload="metadata" referrerpolicy="no-referrer"></video>
+        <a class="media-caption" href="${esc(safeUrl)}" target="_blank" rel="noopener noreferrer">${esc(filename)}</a>
       </div>`;
   }
   if (AUDIO_EXTS.test(pathname)) {
     return `
       <div class="media-item">
-        <audio class="media-audio" src="${esc(url)}" controls preload="metadata"></audio>
-        <a class="media-caption" href="${esc(url)}" target="_blank" rel="noopener noreferrer">${esc(filename)}</a>
+        <audio class="media-audio" src="${esc(safeUrl)}" controls preload="metadata"></audio>
+        <a class="media-caption" href="${esc(safeUrl)}" target="_blank" rel="noopener noreferrer">${esc(filename)}</a>
       </div>`;
   }
-  return `<a class="att-link" href="${esc(url)}" target="_blank" rel="noopener noreferrer">📎 ${esc(filename)}</a>`;
+  return `<a class="att-link" href="${esc(safeUrl)}" target="_blank" rel="noopener noreferrer">${esc(filename)}</a>`;
 }
 
 function buildMediaHtml(m) {
@@ -1455,7 +1659,7 @@ function buildMediaHtml(m) {
         seen.add(raw);
         parts.push(
           `<div class="media-item gif-unfurl" data-unfurl-url="${esc(raw)}">
-            <div class="gif-placeholder">🎞️ Loading GIF…</div>
+            <div class="gif-placeholder">Loading GIF…</div>
           </div>`
         );
       }
@@ -1480,7 +1684,7 @@ function hydrateMediaIn(container) {
         if (!wrap) return;
         wrap.innerHTML = `
           <div class="media-fallback">
-            <span>🖼️ <strong>${esc(name)}</strong> could not be loaded${isDiscordCdn ? " (Discord CDN links expire after ~24h)" : ""}.</span>
+            <span><strong>${esc(name)}</strong> could not be loaded${isDiscordCdn ? " (Discord CDN links expire after ~24h)" : ""}.</span>
             <a href="${esc(url)}" target="_blank" rel="noopener noreferrer">Try opening original link ↗</a>
           </div>`;
       },
@@ -1523,19 +1727,20 @@ async function unfurlNode(el) {
     unfurlCache.set(url, data);
   }
 
-  if (!data.ok || !data.media_url) {
-    el.innerHTML = `<a class="att-link" href="${esc(url)}" target="_blank" rel="noopener noreferrer">🎞️ ${esc(url)}</a>`;
+  const mediaUrl = safeHttpUrl(data.media_url);
+  if (!data.ok || !mediaUrl) {
+    el.innerHTML = `<a class="att-link" href="${esc(safeHttpUrl(url) || "#")}" target="_blank" rel="noopener noreferrer">${esc(url)}</a>`;
     return;
   }
 
   if (data.media_type === "video") {
     el.innerHTML = `
-      <video class="media-video" src="${esc(data.media_url)}" autoplay loop muted playsinline controls referrerpolicy="no-referrer"></video>
-      <a class="media-caption" href="${esc(url)}" target="_blank" rel="noopener noreferrer">GIF ↗</a>`;
+      <video class="media-video" src="${esc(mediaUrl)}" autoplay loop muted playsinline controls referrerpolicy="no-referrer"></video>
+      <a class="media-caption" href="${esc(safeHttpUrl(url) || "#")}" target="_blank" rel="noopener noreferrer">GIF ↗</a>`;
   } else {
     el.innerHTML = `
-      <img class="media-img" src="${esc(data.media_url)}" alt="GIF" loading="lazy" referrerpolicy="no-referrer" data-lightbox="${esc(data.media_url)}" data-fallback-name="GIF" />
-      <a class="media-caption" href="${esc(url)}" target="_blank" rel="noopener noreferrer">GIF ↗</a>`;
+      <img class="media-img" src="${esc(mediaUrl)}" alt="GIF" loading="lazy" referrerpolicy="no-referrer" data-lightbox="${esc(mediaUrl)}" data-fallback-name="GIF" />
+      <a class="media-caption" href="${esc(safeHttpUrl(url) || "#")}" target="_blank" rel="noopener noreferrer">GIF ↗</a>`;
     hydrateMediaIn(el);
   }
 }
@@ -1689,12 +1894,12 @@ async function loadAccount() {
   const box = $("#account-content");
 
   if (!Object.keys(acc).length) {
-    box.innerHTML = '<div class="empty-state">No Account (Tili/user.json) data found in this package.</div>';
+    box.innerHTML = '<div class="empty-state">No account data found in this package.</div>';
     return;
   }
 
   const avatarHtml = data.has_avatar
-    ? `<img class="profile-avatar" src="/api/avatar?t=${Date.now()}" alt="Avatar" />`
+    ? `<img class="profile-avatar" src="/api/avatar?t=${Date.now()}" width="72" height="72" alt="Avatar" />`
     : `<div class="brand-badge">DP</div>`;
 
   const fields = [
@@ -1728,13 +1933,15 @@ async function loadAccount() {
     ${
       connections.length
         ? `<div class="card">
-            <h3>Connected Accounts (${connections.length})</h3>
-            <table class="data-table">
-              <thead><tr><th>Platform</th><th>Name</th><th>ID</th></tr></thead>
-              <tbody>
-                ${connections.map((c) => `<tr><td>${esc(c.type)}</td><td>${esc(c.name)}</td><td><code>${esc(c.id)}</code></td></tr>`).join("")}
-              </tbody>
-            </table>
+            <h3>Connected accounts (${connections.length})</h3>
+            <div class="table-wrap">
+              <table class="data-table">
+                <thead><tr><th>Platform</th><th>Name</th><th>ID</th></tr></thead>
+                <tbody>
+                  ${connections.map((c) => `<tr><td>${esc(c.type)}</td><td>${esc(c.name)}</td><td><code>${esc(c.id)}</code></td></tr>`).join("")}
+                </tbody>
+              </table>
+            </div>
           </div>`
         : ""
     }
@@ -1743,16 +1950,18 @@ async function loadAccount() {
       relationships.length
         ? `<div class="card">
             <h3>Relationships (${relationships.length})</h3>
-            <table class="data-table">
-              <thead><tr><th>User</th><th>Type</th><th>ID</th></tr></thead>
-              <tbody>
-                ${relationships.slice(0, 200).map((r) => {
-                  const u = r.user || r;
-                  const typeMap = { 1: "Friend", 2: "Blocked", 3: "Incoming", 4: "Outgoing" };
-                  return `<tr><td>${esc(u.global_name || u.username || r.nickname || "Unknown")}</td><td>${esc(typeMap[r.type] || r.type)}</td><td><code>${esc(u.id || r.id)}</code></td></tr>`;
-                }).join("")}
-              </tbody>
-            </table>
+            <div class="table-wrap">
+              <table class="data-table">
+                <thead><tr><th>User</th><th>Type</th><th>ID</th></tr></thead>
+                <tbody>
+                  ${relationships.slice(0, 200).map((r) => {
+                    const u = r.user || r;
+                    const typeMap = { 1: "Friend", 2: "Blocked", 3: "Incoming", 4: "Outgoing" };
+                    return `<tr><td>${esc(u.global_name || u.username || r.nickname || "Unknown")}</td><td>${esc(typeMap[r.type] || r.type)}</td><td><code>${esc(u.id || r.id)}</code></td></tr>`;
+                  }).join("")}
+                </tbody>
+              </table>
+            </div>
           </div>`
         : ""
     }
@@ -1772,7 +1981,7 @@ async function loadAds() {
   const keys = Object.keys(ads);
 
   if (!keys.length) {
-    box.innerHTML = '<div class="empty-state">No Ads (Mainokset) data found in this package.</div>';
+    box.innerHTML = '<div class="empty-state">No ads data found in this package.</div>';
     return;
   }
 
@@ -1797,7 +2006,316 @@ async function loadAds() {
   box.innerHTML = html;
 }
 
-/* ==================== Activity & Activities ==================== */
+/* ==================== Activity Insights & Raw Logs ==================== */
+
+function setActivityMode(mode) {
+  state.activityMode = mode;
+  $$("#activity-mode-tabs .seg-btn").forEach((b) => b.classList.toggle("active", b.dataset.actmode === mode));
+  $("#activity-insights-pane").classList.toggle("hidden", mode !== "insights");
+  $("#activity-raw-pane").classList.toggle("hidden", mode !== "raw");
+  if (mode === "insights") {
+    loadActivityInsights(false);
+  }
+}
+
+async function loadActivityInsights(fullScan = false) {
+  const pane = $("#activity-insights-pane");
+  pane.innerHTML = `<div class="empty-state"><div class="spinner" style="margin:0 auto 12px;"></div>${fullScan ? "Scanning full Activity archive (this may take a moment)…" : "Analyzing Activity telemetry logs…"}</div>`;
+  try {
+    const data = await api(`/api/activity/insights?full=${fullScan ? "1" : "0"}`);
+    state.activityInsights = data;
+    renderActivityInsights(pane, data);
+  } catch (err) {
+    pane.innerHTML = `<div class="empty-state">Failed to analyze activity logs: ${esc(err.message)}</div>`;
+  }
+}
+
+function renderRankBars(pairs, emptyText) {
+  if (!pairs || !pairs.length) return `<div class="muted">${esc(emptyText)}</div>`;
+  const mx = Math.max(1, ...pairs.map((p) => p[1]));
+  return pairs
+    .map(([label, cnt]) => {
+      const pct = Math.max(2, Math.round((cnt / mx) * 100));
+      return `
+        <div class="rank-row" style="cursor:default;">
+          <div class="rank-name">${esc(label)}</div>
+          <div class="rank-bar-wrap"><div class="rank-bar" style="width:${pct}%"></div></div>
+          <div class="rank-count">${fmtNum(cnt)}</div>
+        </div>`;
+    })
+    .join("");
+}
+
+function renderActivityInsights(pane, data) {
+  if (!data.has_activity_files || !data.total_events_scanned) {
+    pane.innerHTML =
+      '<div class="empty-state">No Activity NDJSON analytics logs found in this package.</div>';
+    return;
+  }
+
+  const s = data.summary || {};
+  const engLabel = data.cached
+    ? "cached"
+    : `${data.engine === "native_c" ? "native C" : "fast Python"}${typeof data.elapsed_ms === "number" ? `, ${data.elapsed_ms} ms` : ""}`;
+  $("#activity-subtitle").textContent =
+    `Scanned ${fmtNum(data.total_events_scanned)} events across ${fmtNum(data.files_scanned)} log file${data.files_scanned === 1 ? "" : "s"}${data.truncated ? " (capped for speed)" : ""} · ${engLabel}.`;
+
+  const voiceSub = s.timed_voice_sessions
+    ? `${fmtDuration(s.total_voice_seconds)} tracked · longest ${fmtDuration(s.longest_voice_seconds)}`
+    : `${fmtNum(s.voice_leaves)} disconnects logged`;
+
+  const cards = [
+    { label: "Events Scanned", value: fmtNum(data.total_events_scanned), sub: `${fmtNum(data.files_scanned)} / ${fmtNum(data.files_total)} files` },
+    { label: "App Opens", value: fmtNum(s.app_opens), sub: `${fmtNum(s.logins)} logins recorded` },
+    { label: "Voice Joins", value: fmtNum(s.voice_joins), sub: voiceSub },
+    { label: "Streams Started", value: fmtNum(s.streams_started), sub: "Go Live / screen shares" },
+    { label: "Reactions Added", value: fmtNum(s.reactions_added), sub: "Emoji reactions logged" },
+    { label: "Servers Joined / Left", value: `${fmtNum(s.servers_joined)} / ${fmtNum(s.servers_left)}`, sub: "Guild membership events" },
+  ];
+
+  const truncBanner = data.truncated
+    ? `<div class="tip-banner modal-row">
+        <span>Scanned the first ${fmtNum(data.max_lines_per_file)} lines per file for speed. Scan all lines to include the rest of the archive.</span>
+        <button id="btn-act-full-scan" class="btn btn-primary btn-sm" type="button">Scan full archive</button>
+      </div>`
+    : "";
+
+  const reactedHtml = (data.top_reacted_emojis || []).length
+    ? data.top_reacted_emojis
+        .map(([em, c]) => `<span class="pill">${esc(em)} <span class="muted">(${fmtNum(c)})</span></span>`)
+        .join("")
+    : '<span class="muted">No reaction emoji names logged.</span>';
+
+  const eventsHtml = (data.top_event_types || []).length
+    ? data.top_event_types
+        .map(
+          ([et, c]) => `
+          <span class="pill pill-interactive">
+            <button class="pill-btn" data-inspect-event="${esc(et)}" type="button" title="Inspect &quot;${esc(et)}&quot; in Raw Logs">
+              <span>${esc(et)}</span> <span class="muted">(${fmtNum(c)})</span>
+            </button>
+          </span>`
+        )
+        .join("")
+    : '<span class="muted">No events.</span>';
+
+  pane.innerHTML = `
+    ${truncBanner}
+    <div class="stats-grid">
+      ${cards
+        .map(
+          (c) => `
+        <div class="stat-card">
+          <div class="stat-label">${esc(c.label)}</div>
+          <div class="stat-value">${esc(c.value)}</div>
+          <div class="stat-sub">${esc(c.sub)}</div>
+        </div>`
+        )
+        .join("")}
+    </div>
+
+    <div class="charts-grid">
+      <div class="card">
+        <h3>Most played games &amp; activities</h3>
+        <div class="rank-list">${renderRankBars(data.top_games, "No game launch events found in these logs.")}</div>
+      </div>
+      <div class="card">
+        <h3>Platforms &amp; operating systems</h3>
+        <div class="sub-label">Clients</div>
+        <div class="rank-list modal-row">${renderRankBars(data.client_breakdown, "No client breakdown recorded.")}</div>
+        <div class="sub-label">Operating systems</div>
+        <div class="rank-list">${renderRankBars(data.os_breakdown, "No OS breakdown recorded.")}</div>
+      </div>
+    </div>
+
+    <div class="charts-grid">
+      <div class="card">
+        <h3>Telemetry activity over time (monthly)</h3>
+        <div id="act-chart-monthly" class="bar-chart horizontal-scroll"></div>
+      </div>
+      <div class="card">
+        <h3>Telemetry activity by hour (${esc(tzDisplayLabel())})</h3>
+        <div id="act-chart-hourly" class="bar-chart"></div>
+      </div>
+    </div>
+
+    <div class="card">
+      <h3>Telemetry activity by day of week</h3>
+      <div id="act-chart-weekday" class="bar-chart bar-chart-compact"></div>
+    </div>
+
+    <div class="charts-grid">
+      <div class="card">
+        <h3>Top reacted emojis</h3>
+        <div class="pill-row">${reactedHtml}</div>
+      </div>
+      <div class="card">
+        <h3 class="card-title-flush">Top event types</h3>
+        <p class="muted card-hint card-hint-spaced">Click an event type to inspect matching entries in Raw Logs.</p>
+        <div class="pill-row">${eventsHtml}</div>
+      </div>
+    </div>`;
+
+  const fullBtn = pane.querySelector("#btn-act-full-scan");
+  if (fullBtn) {
+    fullBtn.addEventListener("click", () => loadActivityInsights(true));
+  }
+
+  renderBarChart(
+    pane.querySelector("#act-chart-monthly"),
+    (data.by_month || []).map(([ym, cnt]) => ({ key: ym, value: cnt })),
+    (it) => it.key.slice(2),
+    (it) => `${it.key}: ${fmtNum(it.value)} events`,
+    "No timestamped events."
+  );
+  renderBarChart(
+    pane.querySelector("#act-chart-hourly"),
+    (data.by_hour || []).map((cnt, hr) => ({ key: hr, value: cnt })),
+    (it) => (it.key % 3 === 0 ? String(it.key).padStart(2, "0") : ""),
+    (it) => `${String(it.key).padStart(2, "0")}:00 — ${fmtNum(it.value)} events`,
+    "No timestamped events."
+  );
+  const wdNames = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
+  renderBarChart(
+    pane.querySelector("#act-chart-weekday"),
+    (data.by_weekday || []).map((cnt, idx) => ({ key: wdNames[idx], value: cnt })),
+    (it) => it.key,
+    (it) => `${it.key}: ${fmtNum(it.value)} events`,
+    "No timestamped events."
+  );
+
+  pane.querySelectorAll("[data-inspect-event]").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      const et = btn.dataset.inspectEvent;
+      setActivityMode("raw");
+      if (!state.activityFiles.length) await loadActivityFiles();
+      const target =
+        state.activityFiles.find((f) => f.category === "analytics") || state.activityFiles[0];
+      if (target) {
+        state.activeActivityFile = target.path;
+        state.activityOffset = 0;
+        renderActivityFileList();
+        loadActivityDetail(et);
+      }
+    });
+  });
+}
+
+/* ==================== Multi-Package Merge Modal ==================== */
+
+function openMergeModal() {
+  $("#merge-error").classList.add("hidden");
+  $("#merge-success").classList.add("hidden");
+  $("#merge-path-input").value = "";
+  renderMergeModalLists();
+  $("#merge-modal").classList.remove("hidden");
+}
+
+function closeMergeModal() {
+  $("#merge-modal").classList.add("hidden");
+}
+
+function renderMergeModalLists() {
+  const sources = state.summary?.merged_sources || (state.summary?.source_path ? [state.summary.source_path] : []);
+  $("#merge-sources-list").innerHTML = sources
+    .map(
+      (p, i) => `
+      <div class="suggestion-item" style="cursor:default;">
+        <span>${esc(p)}</span>
+        <span class="pill ${i === 0 ? "pill-accent" : ""}">${i === 0 ? "Primary" : "Merged"}</span>
+      </div>`
+    )
+    .join("");
+
+  const lowerLoaded = new Set(sources.map((s) => s.toLowerCase()));
+  const others = (state.recentPackages || []).filter(
+    (r) => r.exists && !lowerLoaded.has(r.path.toLowerCase())
+  );
+  const box = $("#merge-recents-box");
+  const list = $("#merge-recents-list");
+  if (!others.length) {
+    box.classList.add("hidden");
+    return;
+  }
+  box.classList.remove("hidden");
+  list.innerHTML = others
+    .map(
+      (r) => `
+      <button class="suggestion-item" data-merge-path="${esc(r.path)}" type="button">
+        <span>${esc(r.path)}</span>
+        <span class="pill pill-accent">Merge</span>
+      </button>`
+    )
+    .join("");
+  list.querySelectorAll("[data-merge-path]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      $("#merge-path-input").value = btn.dataset.mergePath;
+      submitMergePackage(btn.dataset.mergePath);
+    });
+  });
+}
+
+async function submitMergePackage(path) {
+  const target = (path || "").trim();
+  const errEl = $("#merge-error");
+  const okEl = $("#merge-success");
+  const inpEl = $("#merge-path-input");
+  errEl.classList.add("hidden");
+  okEl.classList.add("hidden");
+  if (inpEl) inpEl.removeAttribute("aria-invalid");
+  if (!target) {
+    errEl.textContent = "Enter or browse to a package.zip or extracted folder to merge.";
+    errEl.classList.remove("hidden");
+    if (inpEl) inpEl.setAttribute("aria-invalid", "true");
+    return;
+  }
+  $("#merge-progress").classList.remove("hidden");
+  $("#btn-merge-submit").disabled = true;
+  try {
+    const res = await api("/api/merge-package", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ path: target }),
+    });
+    if (res.settings) applySettingsToUI(res.settings);
+    if (res.recent_packages) {
+      state.recentPackages = res.recent_packages;
+      renderRecentPackages(state.recentPackages);
+    }
+    if (res.summary) {
+      state.summary = res.summary;
+      state.mentionUsers = res.summary.mention_users || {};
+      state.mentionChannels = res.summary.mention_channels || {};
+      state.loadedTabs.clear();
+      $("#badge-channels").textContent = fmtNum(res.summary.counts.channels);
+      $("#badge-servers").textContent = fmtNum(res.summary.counts.servers);
+      if (state.overviewYear) {
+        await loadOverviewForYear(state.overviewYear);
+      } else {
+        renderOverview(res.summary);
+      }
+      if ($("#view-messages").classList.contains("active")) {
+        await loadChannels();
+        if (state.activeChannelId) await loadChannelMessages();
+      }
+      if ($("#view-servers").classList.contains("active")) {
+        await loadServers();
+      }
+    }
+    okEl.textContent =
+      `Merged package: added ${fmtNum(res.added_messages)} new messages, ${fmtNum(res.added_channels)} new channels, and ${fmtNum(res.added_servers)} new servers` +
+      (res.skipped_messages ? ` (${fmtNum(res.skipped_messages)} duplicates skipped).` : ".");
+    okEl.classList.remove("hidden");
+    $("#merge-path-input").value = "";
+    renderMergeModalLists();
+  } catch (err) {
+    errEl.textContent = err.message;
+    errEl.classList.remove("hidden");
+  } finally {
+    $("#merge-progress").classList.add("hidden");
+    $("#btn-merge-submit").disabled = false;
+  }
+}
 
 async function loadActivityFiles() {
   const [actData, actsData] = await Promise.all([api("/api/activity"), api("/api/activities")]);
@@ -2024,6 +2542,28 @@ function bindEvents() {
     }
   });
 
+  $("#btn-merge-pkg").addEventListener("click", openMergeModal);
+  $("#merge-modal-close").addEventListener("click", closeMergeModal);
+  $("#merge-modal").addEventListener("click", (e) => {
+    if (e.target.id === "merge-modal") closeMergeModal();
+  });
+  $("#btn-merge-submit").addEventListener("click", () => submitMergePackage($("#merge-path-input").value));
+  $("#merge-path-input").addEventListener("keydown", (e) => {
+    if (e.key === "Enter") submitMergePackage($("#merge-path-input").value);
+  });
+  $("#btn-merge-pick-zip").addEventListener("click", async () => {
+    const res = await api("/api/pick?mode=file");
+    if (res.path) $("#merge-path-input").value = res.path;
+  });
+  $("#btn-merge-pick-folder").addEventListener("click", async () => {
+    const res = await api("/api/pick?mode=folder");
+    if (res.path) $("#merge-path-input").value = res.path;
+  });
+
+  $$("#activity-mode-tabs .seg-btn").forEach((btn) => {
+    btn.addEventListener("click", () => setActivityMode(btn.dataset.actmode));
+  });
+
   $("#btn-switch-pkg").addEventListener("click", () => {
     showLoaderError("");
     $("#loader-screen").classList.remove("hidden");
@@ -2066,6 +2606,10 @@ function bindEvents() {
 
   $$(".nav-item").forEach((btn) => {
     btn.addEventListener("click", () => switchView(btn.dataset.view));
+  });
+  $("#nav-more-toggle").addEventListener("click", () => {
+    const isClosed = $("#nav-more-menu").classList.contains("hidden");
+    setNavMoreOpen(isClosed);
   });
 
   // Channels & Chat mode tabs
@@ -2242,6 +2786,7 @@ function bindEvents() {
     if (e.key === "Escape") {
       closeLightbox();
       closeIgnoredModal();
+      closeMergeModal();
     }
   });
 }
