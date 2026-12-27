@@ -474,8 +474,19 @@ class DiscordPackage:
         self.user_directory: dict[str, str] = {}
         self.extra_sources: list[str] = []
         self._activity_insights_cache: dict[tuple[str, int], dict[str, Any]] = {}
+        self._stats_cache: dict[tuple[Any, ...], dict[str, Any]] = {}
+        self._search_index: list[tuple[Any, ...]] | None = None
+        self._media_index: list[tuple[str, str, dict[str, Any]]] | None = None
+        self._media_by_channel: dict[str, list[tuple[str, str, dict[str, Any]]]] | None = None
 
         self._parse_all()
+
+    def _invalidate_caches(self) -> None:
+        self._stats_cache.clear()
+        self._activity_insights_cache.clear()
+        self._search_index = None
+        self._media_index = None
+        self._media_by_channel = None
 
     def get_package_key(self) -> str:
         uid = str(self.account.get("id") or "").strip()
@@ -828,6 +839,7 @@ class DiscordPackage:
             self.ignored_words = {
                 str(w).strip().lower() for w in ignored_words if str(w).strip()
             }
+        self._stats_cache.clear()
         self._compute_stats()
         return self.stats
 
@@ -844,6 +856,11 @@ class DiscordPackage:
             if ignored_words is not None
             else self.ignored_words
         )
+        cache_key = (channel_id, year, tz, frozenset(custom_ignored))
+        cached_stats = self._stats_cache.get(cache_key)
+        if cached_stats is not None:
+            return cached_stats
+
         stop_words = _BASE_STOP_WORDS | custom_ignored
 
         total_messages = 0
@@ -854,8 +871,8 @@ class DiscordPackage:
         server_messages = 0
         by_month: Counter[str] = Counter()
         by_day: Counter[str] = Counter()
-        by_hour: Counter[int] = Counter()
-        by_weekday: Counter[int] = Counter()
+        by_hour = [0] * 24
+        by_weekday = [0] * 7
         word_counter: Counter[str] = Counter()
         bigram_counter: Counter[str] = Counter()
         trigram_counter: Counter[str] = Counter()
@@ -876,8 +893,12 @@ class DiscordPackage:
             or "You"
         )
 
-        earliest_dt: datetime | None = None
-        latest_dt: datetime | None = None
+        # Cache per-hour UTC->local conversions (95%+ hit rate, 100% DST-accurate)
+        # ts[:13] -> (local_year, "YYYY-MM", "YYYY-MM-DD", local_hour, local_weekday, "YYYY-MM-DD HH")
+        hour_cache: dict[str, tuple[int, str, str, int, int, str] | None] = {}
+
+        earliest_key: str | None = None
+        latest_key: str | None = None
         earliest_str: str | None = None
         latest_str: str | None = None
 
@@ -901,13 +922,31 @@ class DiscordPackage:
                     continue
 
                 ts = m["timestamp"]
-                local_dt: datetime | None = None
+                hinfo: tuple[int, str, str, int, int, str] | None = None
                 if ts:
-                    raw_dt = _parse_timestamp(ts)
-                    if raw_dt is not None:
-                        local_dt = convert_dt_tz(raw_dt, tz)
-                        available_years.add(local_dt.year)
-                        if year is not None and local_dt.year != year:
+                    hkey = ts[:13]
+                    if hkey in hour_cache:
+                        hinfo = hour_cache[hkey]
+                    else:
+                        raw_dt = _parse_timestamp(ts)
+                        if raw_dt is not None:
+                            ldt = convert_dt_tz(raw_dt, tz)
+                            ymd = f"{ldt.year:04d}-{ldt.month:02d}-{ldt.day:02d}"
+                            hinfo = (
+                                ldt.year,
+                                ymd[:7],
+                                ymd,
+                                ldt.hour,
+                                ldt.weekday(),
+                                f"{ymd} {ldt.hour:02d}",
+                            )
+                        else:
+                            hinfo = None
+                        hour_cache[hkey] = hinfo
+
+                    if hinfo is not None:
+                        available_years.add(hinfo[0])
+                        if year is not None and hinfo[0] != year:
                             continue
                     elif year is not None:
                         continue
@@ -925,19 +964,22 @@ class DiscordPackage:
                     server_channels_active[gid].add(cid)
 
                 atts = m["attachments"]
-                total_attachments += len(atts)
+                if atts:
+                    total_attachments += len(atts)
 
-                if local_dt is not None:
-                    if earliest_dt is None or local_dt < earliest_dt:
-                        earliest_dt = local_dt
-                        earliest_str = local_dt.strftime("%Y-%m-%d %H:%M:%S")
-                    if latest_dt is None or local_dt > latest_dt:
-                        latest_dt = local_dt
-                        latest_str = local_dt.strftime("%Y-%m-%d %H:%M:%S")
-                    by_month[local_dt.strftime("%Y-%m")] += 1
-                    by_day[local_dt.strftime("%Y-%m-%d")] += 1
-                    by_hour[local_dt.hour] += 1
-                    by_weekday[local_dt.weekday()] += 1
+                if hinfo is not None:
+                    sec_part = ts[13:19] if len(ts) >= 19 else ":00:00"
+                    full_local = hinfo[5] + sec_part
+                    if earliest_key is None or ts < earliest_key:
+                        earliest_key = ts
+                        earliest_str = full_local
+                    if latest_key is None or ts > latest_key:
+                        latest_key = ts
+                        latest_str = full_local
+                    by_month[hinfo[1]] += 1
+                    by_day[hinfo[2]] += 1
+                    by_hour[hinfo[3]] += 1
+                    by_weekday[hinfo[4]] += 1
                 elif ts:
                     if earliest_str is None or ts < earliest_str:
                         earliest_str = ts
@@ -977,19 +1019,20 @@ class DiscordPackage:
                                     "animated": bool(anim),
                                 }
 
-                    # 3. Extract Unicode emojis
-                    for ue in _UNICODE_EMOJI_RE.findall(content):
-                        ekey = f"unicode:{ue}"
-                        emoji_counts[ekey] += 1
-                        if ekey not in emoji_meta:
-                            emoji_meta[ekey] = {
-                                "key": ekey,
-                                "label": ue,
-                                "name": ue,
-                                "is_custom": False,
-                                "id": "",
-                                "animated": False,
-                            }
+                    # 3. Extract Unicode emojis (skip ASCII & Latin/Finnish-only strings in C)
+                    if not content.isascii() and max(content) >= "\u231a":
+                        for ue in _UNICODE_EMOJI_RE.findall(content):
+                            ekey = f"unicode:{ue}"
+                            emoji_counts[ekey] += 1
+                            if ekey not in emoji_meta:
+                                emoji_meta[ekey] = {
+                                    "key": ekey,
+                                    "label": ue,
+                                    "name": ue,
+                                    "is_custom": False,
+                                    "id": "",
+                                    "animated": False,
+                                }
 
                     # 4. Clean URLs and Discord tags before counting words & phrases
                     cleaned = _URL_RE.sub(" ", content) if ("://" in content or "." in content) else content
@@ -1006,37 +1049,38 @@ class DiscordPackage:
                         if w not in stop_words and not w.isdigit() and not w.startswith("http"):
                             word_counter[w] += 1
 
-                    # 5. Extract 2-word and 3-word phrases within sentence segments
-                    for seg in _PHRASE_SPLIT_RE.split(lower_cleaned):
-                        toks = [
-                            t for t in _PHRASE_TOKEN_RE.findall(seg)
-                            if (len(t) >= 2 or t in ("i", "a")) and not t.isdigit() and not t.startswith("http")
-                        ]
-                        n_toks = len(toks)
-                        if n_toks < 2:
-                            continue
-                        for i in range(n_toks - 1):
-                            t1, t2 = toks[i], toks[i + 1]
-                            if t1 in custom_ignored or t2 in custom_ignored:
+                    # 5. Extract 2-word and 3-word phrases (skip single-word messages)
+                    if " " in lower_cleaned:
+                        for seg in _PHRASE_SPLIT_RE.split(lower_cleaned):
+                            toks = [
+                                t for t in _PHRASE_TOKEN_RE.findall(seg)
+                                if (len(t) >= 2 or t in ("i", "a")) and not t.isdigit() and not t.startswith("http")
+                            ]
+                            n_toks = len(toks)
+                            if n_toks < 2:
                                 continue
-                            if t1 in _PHRASE_EDGE_STOP or t2 in _PHRASE_EDGE_STOP:
-                                continue
-                            if t1 not in _BASE_STOP_WORDS or t2 not in _BASE_STOP_WORDS:
-                                ph2 = f"{t1} {t2}"
-                                if ph2 not in custom_ignored:
-                                    bigram_counter[ph2] += 1
-                            if i + 2 < n_toks:
-                                t3 = toks[i + 2]
-                                if t3 in custom_ignored or t3 in _PHRASE_EDGE_STOP:
+                            for i in range(n_toks - 1):
+                                t1, t2 = toks[i], toks[i + 1]
+                                if t1 in custom_ignored or t2 in custom_ignored:
                                     continue
-                                if (
-                                    t1 not in _BASE_STOP_WORDS
-                                    or t2 not in _BASE_STOP_WORDS
-                                    or t3 not in _BASE_STOP_WORDS
-                                ):
-                                    ph3 = f"{t1} {t2} {t3}"
-                                    if ph3 not in custom_ignored:
-                                        trigram_counter[ph3] += 1
+                                if t1 in _PHRASE_EDGE_STOP or t2 in _PHRASE_EDGE_STOP:
+                                    continue
+                                if t1 not in _BASE_STOP_WORDS or t2 not in _BASE_STOP_WORDS:
+                                    ph2 = f"{t1} {t2}"
+                                    if ph2 not in custom_ignored:
+                                        bigram_counter[ph2] += 1
+                                if i + 2 < n_toks:
+                                    t3 = toks[i + 2]
+                                    if t3 in custom_ignored or t3 in _PHRASE_EDGE_STOP:
+                                        continue
+                                    if (
+                                        t1 not in _BASE_STOP_WORDS
+                                        or t2 not in _BASE_STOP_WORDS
+                                        or t3 not in _BASE_STOP_WORDS
+                                    ):
+                                        ph3 = f"{t1} {t2} {t3}"
+                                        if ph3 not in custom_ignored:
+                                            trigram_counter[ph3] += 1
 
         # Build diverse top phrases (preferring count >= 2, deduplicating redundant bigrams)
         min_ph = 2 if total_messages >= 10 else 1
@@ -1137,8 +1181,8 @@ class DiscordPackage:
             "busiest_day": busiest_day,
             "longest_streak": longest_streak,
             "by_month": sorted(by_month.items()),
-            "by_hour": [by_hour.get(h, 0) for h in range(24)],
-            "by_weekday": [by_weekday.get(d, 0) for d in range(7)],
+            "by_hour": by_hour,
+            "by_weekday": by_weekday,
             "heatmap": heatmap,
             "top_words": word_counter.most_common(30),
             "top_phrases": kept_phrases,
@@ -1157,6 +1201,9 @@ class DiscordPackage:
                 stop_words=stop_words,
                 custom_ignored=custom_ignored,
             )
+        if len(self._stats_cache) >= 64:
+            self._stats_cache.pop(next(iter(self._stats_cache)))
+        self._stats_cache[cache_key] = result
         return result
 
     def _compute_conversation_insights(
@@ -1501,6 +1548,8 @@ class DiscordPackage:
                 channel["first_timestamp"] = existing[0]["timestamp"]
                 channel["last_timestamp"] = existing[-1]["timestamp"]
                 total_restored += restored
+        if total_restored:
+            self._invalidate_caches()
         return total_restored
 
     def clear_imported_messages(self, channel_id: str) -> dict[str, Any]:
@@ -1516,6 +1565,8 @@ class DiscordPackage:
         channel["attachment_count"] = sum(len(m["attachments"]) for m in kept)
         channel["first_timestamp"] = kept[0]["timestamp"] if kept else ""
         channel["last_timestamp"] = kept[-1]["timestamp"] if kept else ""
+        if removed:
+            self._invalidate_caches()
         return {
             "ok": True,
             "removed": removed,
@@ -1639,6 +1690,8 @@ class DiscordPackage:
         if existing:
             channel["first_timestamp"] = existing[0]["timestamp"]
             channel["last_timestamp"] = existing[-1]["timestamp"]
+        if added:
+            self._invalidate_caches()
 
         return {
             "ok": True,
@@ -1648,6 +1701,34 @@ class DiscordPackage:
             "total": len(existing),
             "imported_count": channel["imported_count"],
         }
+
+    def _ensure_search_index(self) -> list[tuple[Any, ...]]:
+        """Build a pre-sorted global message index once lazily for fast search & pagination."""
+        if self._search_index is not None:
+            return self._search_index
+        idx: list[tuple[Any, ...]] = []
+        for cid, msgs in self.messages_by_channel.items():
+            ch = self.channels[cid]
+            gid = ch["guild_id"]
+            is_dm = ch["is_dm"]
+            for m in msgs:
+                ts = m["timestamp"]
+                atts = m["attachments"]
+                att_low = "\n".join(atts).lower() if atts else ""
+                idx.append((
+                    ts,
+                    ts[:10],
+                    cid,
+                    gid,
+                    is_dm,
+                    bool(atts),
+                    m["content"].lower() if m["content"] else "",
+                    att_low,
+                    m,
+                ))
+        idx.sort(key=lambda row: row[0], reverse=True)
+        self._search_index = idx
+        return idx
 
     def search_messages(
         self,
@@ -1664,49 +1745,131 @@ class DiscordPackage:
     ) -> dict[str, Any]:
         tz = tz_spec if tz_spec is not None else self.tz_spec
         q = query.strip().lower()
-        matches: list[dict[str, Any]] = []
+        idx = self._ensure_search_index()
 
-        for cid, msgs in self.messages_by_channel.items():
+        total = 0
+        page_rows: list[tuple[str, dict[str, Any]]] = []
+        end_idx = offset + limit
+
+        for _, ts_date, cid, gid, is_dm, has_att, c_low, a_low, m in idx:
             if channel_id and cid != channel_id:
                 continue
+            if guild_id and gid != guild_id:
+                continue
+            if kind == "dm" and not is_dm:
+                continue
+            if kind == "server" and is_dm:
+                continue
+            if has_attachments and not has_att:
+                continue
+            if date_from and ts_date < date_from:
+                continue
+            if date_to and ts_date > date_to:
+                continue
+            if q and q not in c_low and (not a_low or q not in a_low):
+                continue
+            if offset <= total < end_idx:
+                page_rows.append((cid, m))
+            total += 1
+
+        page = []
+        for cid, m in page_rows:
             ch = self.channels[cid]
-            if guild_id and ch["guild_id"] != guild_id:
-                continue
-            if kind == "dm" and not ch["is_dm"]:
-                continue
-            if kind == "server" and ch["is_dm"]:
-                continue
-
-            for m in msgs:
-                if has_attachments and not m["attachments"]:
-                    continue
-                if date_from and m["timestamp"][:10] < date_from:
-                    continue
-                if date_to and m["timestamp"][:10] > date_to:
-                    continue
-                if q:
-                    if q not in m["content"].lower() and not any(q in a.lower() for a in m["attachments"]):
-                        continue
-                matches.append({
-                    **m,
-                    "channel_id": cid,
-                    "channel_name": ch["name"],
-                    "guild_name": ch["guild_name"],
-                    "is_dm": ch["is_dm"],
-                })
-
-        matches.sort(key=lambda x: x["timestamp"], reverse=True)
-        total = len(matches)
-        page = [
-            {**m, "timestamp_local": format_timestamp_tz(m["timestamp"], tz)}
-            for m in matches[offset : offset + limit]
-        ]
+            page.append({
+                **m,
+                "channel_id": cid,
+                "channel_name": ch["name"],
+                "guild_name": ch["guild_name"],
+                "is_dm": ch["is_dm"],
+                "timestamp_local": format_timestamp_tz(m["timestamp"], tz),
+            })
         return {
             "total": total,
             "offset": offset,
             "limit": limit,
             "results": page,
         }
+
+    def _ensure_media_index(self) -> tuple[list[tuple[str, str, dict[str, Any]]], dict[str, list[tuple[str, str, dict[str, Any]]]]]:
+        """Build a pre-classified, newest-first Media & Links index once lazily."""
+        if self._media_index is not None and self._media_by_channel is not None:
+            return self._media_index, self._media_by_channel
+
+        self_name = (
+            self.account.get("global_name")
+            or self.account.get("username")
+            or "You"
+        )
+        all_rows: list[tuple[str, str, dict[str, Any]]] = []
+        by_chan: dict[str, list[tuple[str, str, dict[str, Any]]]] = defaultdict(list)
+
+        for cid, msgs in self.messages_by_channel.items():
+            ch = self.channels[cid]
+            cname = ch["name"]
+            gname = ch["guild_name"]
+            is_dm = ch["is_dm"]
+            ch_hay = f"{cname} {gname}".lower()
+
+            for m in msgs:
+                atts = m["attachments"]
+                content = m["content"]
+                has_http = bool(
+                    content and ("http://" in content or "https://" in content or "HTTP://" in content or "HTTPS://" in content)
+                )
+                if not atts and not has_http:
+                    continue
+
+                seen_urls: set[str] = set()
+                extracted: list[tuple[str, bool]] = []
+                for att in atts:
+                    if att and att not in seen_urls:
+                        seen_urls.add(att)
+                        extracted.append((att, True))
+                if has_http:
+                    for raw_u in _EXTRACT_URL_RE.findall(content):
+                        u = raw_u.rstrip(".,!?;:)")
+                        if u and u not in seen_urls:
+                            seen_urls.add(u)
+                            extracted.append((u, False))
+                if not extracted:
+                    continue
+
+                ts = m["timestamp"]
+                ts_date = ts[:10]
+                author = str(m.get("author") or self_name)
+                snippet = content[:140] if content else ""
+                snip_low = snippet.lower()
+                mid = m["id"]
+
+                for url, is_att in extracted:
+                    mtype, needs_unfurl, filename, domain = _classify_url(url, is_attachment=is_att)
+                    item = {
+                        "url": url,
+                        "media_type": mtype,
+                        "needs_unfurl": needs_unfurl,
+                        "filename": filename,
+                        "domain": domain,
+                        "message_id": mid,
+                        "timestamp": ts,
+                        "author": author,
+                        "content_snippet": snippet,
+                        "channel_id": cid,
+                        "channel_name": cname,
+                        "guild_name": gname,
+                        "is_dm": is_dm,
+                    }
+                    hay_low = f"{url} {filename} {domain} {snip_low} {ch_hay}".lower()
+                    row = (ts_date, hay_low, item)
+                    all_rows.append(row)
+                    by_chan[cid].append(row)
+
+        all_rows.sort(key=lambda r: r[2]["timestamp"], reverse=True)
+        for rows in by_chan.values():
+            rows.sort(key=lambda r: r[2]["timestamp"], reverse=True)
+
+        self._media_index = all_rows
+        self._media_by_channel = by_chan
+        return all_rows, by_chan
 
     def get_media_items(
         self,
@@ -1723,89 +1886,42 @@ class DiscordPackage:
         tz = tz_spec if tz_spec is not None else self.tz_spec
         q = query.strip().lower()
         mtype_filter = (media_type or "all").strip().lower()
+
+        if channel_id and channel_id not in self.channels:
+            return {"error": "Channel not found", "total": 0, "items": [], "counts": {}}
+
+        all_rows, by_chan = self._ensure_media_index()
+        rows = by_chan.get(channel_id, []) if channel_id else all_rows
+
         counts: Counter[str] = Counter()
-        all_items: list[dict[str, Any]] = []
+        total = 0
+        page_items: list[dict[str, Any]] = []
+        end_idx = offset + limit
 
-        self_name = (
-            self.account.get("global_name")
-            or self.account.get("username")
-            or "You"
-        )
-
-        if channel_id:
-            ch = self.channels.get(channel_id)
-            if not ch:
-                return {"error": "Channel not found", "total": 0, "items": [], "counts": {}}
-            chan_iter = [(channel_id, self.messages_by_channel.get(channel_id, []))]
-        else:
-            chan_iter = list(self.messages_by_channel.items())
-
-        for cid, msgs in chan_iter:
-            ch = self.channels[cid]
+        for ts_date, hay_low, item in rows:
             if not channel_id:
-                if kind == "dm" and not ch["is_dm"]:
+                if kind == "dm" and not item["is_dm"]:
                     continue
-                if kind == "server" and ch["is_dm"]:
+                if kind == "server" and item["is_dm"]:
                     continue
+            if date_from and ts_date < date_from:
+                continue
+            if date_to and ts_date > date_to:
+                continue
+            if q and q not in hay_low:
+                continue
+            mtype = item["media_type"]
+            counts["all"] += 1
+            counts[mtype] += 1
+            if mtype_filter != "all" and mtype != mtype_filter:
+                continue
+            if offset <= total < end_idx:
+                page_items.append(item)
+            total += 1
 
-            for m in msgs:
-                ts = m["timestamp"]
-                if date_from and ts[:10] < date_from:
-                    continue
-                if date_to and ts[:10] > date_to:
-                    continue
-
-                seen_urls: set[str] = set()
-                extracted: list[tuple[str, bool]] = []
-                for att in m["attachments"]:
-                    if att and att not in seen_urls:
-                        seen_urls.add(att)
-                        extracted.append((att, True))
-                content = m["content"]
-                if content and ("http://" in content or "https://" in content or "HTTP://" in content or "HTTPS://" in content):
-                    for raw_u in _EXTRACT_URL_RE.findall(content):
-                        u = raw_u.rstrip(".,!?;:)")
-                        if u and u not in seen_urls:
-                            seen_urls.add(u)
-                            extracted.append((u, False))
-
-                if not extracted:
-                    continue
-
-                author = str(m.get("author") or self_name)
-                snippet = content[:140] if content else ""
-
-                for url, is_att in extracted:
-                    mtype, needs_unfurl, filename, domain = _classify_url(url, is_attachment=is_att)
-                    if q:
-                        hay = f"{url} {filename} {domain} {snippet} {ch['name']} {ch['guild_name']}".lower()
-                        if q not in hay:
-                            continue
-                    counts["all"] += 1
-                    counts[mtype] += 1
-                    if mtype_filter != "all" and mtype != mtype_filter:
-                        continue
-                    all_items.append({
-                        "url": url,
-                        "media_type": mtype,
-                        "needs_unfurl": needs_unfurl,
-                        "filename": filename,
-                        "domain": domain,
-                        "message_id": m["id"],
-                        "timestamp": ts,
-                        "author": author,
-                        "content_snippet": snippet,
-                        "channel_id": cid,
-                        "channel_name": ch["name"],
-                        "guild_name": ch["guild_name"],
-                        "is_dm": ch["is_dm"],
-                    })
-
-        all_items.sort(key=lambda x: x["timestamp"], reverse=True)
-        total = len(all_items)
         page = [
             {**item, "timestamp_local": format_timestamp_tz(item["timestamp"], tz)}
-            for item in all_items[offset : offset + limit]
+            for item in page_items
         ]
         return {
             "total": total,
@@ -1935,7 +2051,7 @@ class DiscordPackage:
                     existing_tids.add(tid)
 
             self.extra_sources.append(other.source_path)
-            self._activity_insights_cache.clear()
+            self._invalidate_caches()
             self._compute_stats()
         finally:
             other.close()

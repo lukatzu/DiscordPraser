@@ -33,6 +33,7 @@ class LocalStore:
         self.settings_path = self.data_dir / "settings.json"
         self.merges_dir = self.data_dir / "merges"
         self.activity_cache_dir = self.data_dir / "activity_cache"
+        self.unfurl_cache_path = self.data_dir / "unfurl_cache.json"
 
     def _ensure_dirs(self) -> None:
         self.data_dir.mkdir(parents=True, exist_ok=True)
@@ -180,3 +181,32 @@ class LocalStore:
         self._ensure_dirs()
         target = self._activity_cache_file(cache_key)
         _atomic_write_text(target, json.dumps(data, ensure_ascii=False))
+
+    # --- Persistent GIF Unfurl Cache ---
+
+    def load_unfurl_cache(self) -> dict[str, dict[str, Any]]:
+        if not self.unfurl_cache_path.is_file():
+            return {}
+        try:
+            raw = json.loads(self.unfurl_cache_path.read_text(encoding="utf-8"))
+            if isinstance(raw, dict):
+                return {
+                    str(k): v
+                    for k, v in raw.items()
+                    if isinstance(k, str) and isinstance(v, dict) and v.get("ok") and v.get("media_url")
+                }
+        except Exception:
+            pass
+        return {}
+
+    def save_unfurl_cache(self, cache: dict[str, dict[str, Any]], max_entries: int = 2000) -> None:
+        self._ensure_dirs()
+        ok_only = {
+            k: v
+            for k, v in cache.items()
+            if isinstance(v, dict) and v.get("ok") and v.get("media_url")
+        }
+        if len(ok_only) > max_entries:
+            keys = list(ok_only.keys())[-max_entries:]
+            ok_only = {k: ok_only[k] for k in keys}
+        _atomic_write_text(self.unfurl_cache_path, json.dumps(ok_only, ensure_ascii=False))

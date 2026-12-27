@@ -265,7 +265,7 @@ UNFURL_ALLOWED_HOSTS = {
     "klipy.com",
     "www.klipy.com",
 }
-_UNFURL_CACHE: dict[str, dict[str, Any]] = {}
+_UNFURL_CACHE: dict[str, dict[str, Any]] = STATE.store.load_unfurl_cache()
 _UNFURL_CACHE_MAX = 2000
 _UNFURL_LOCK = threading.Lock()
 
@@ -296,6 +296,11 @@ def _cache_unfurl(url: str, result: dict[str, Any]) -> None:
         if len(_UNFURL_CACHE) >= _UNFURL_CACHE_MAX:
             _UNFURL_CACHE.pop(next(iter(_UNFURL_CACHE)))
         _UNFURL_CACHE[url] = result
+        if result.get("ok"):
+            try:
+                STATE.store.save_unfurl_cache(_UNFURL_CACHE, max_entries=_UNFURL_CACHE_MAX)
+            except Exception:
+                pass
 
 
 def _unfurl_gif_url(url: str) -> dict[str, Any]:
