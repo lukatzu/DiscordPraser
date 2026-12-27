@@ -5,6 +5,9 @@ package/
 .venv/
 venv/
 .discordpraser_data/
+build/
+dist/
+*.spec
 native/*.dll
 native/*.so
 native/*.dylib

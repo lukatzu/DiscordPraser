@@ -55,7 +55,7 @@ def main() -> int:
 
     cmd: list[str] | None = None
     if gcc:
-        flags = ["-O3", "-shared"] + ([] if is_win else ["-fPIC"])
+        flags = ["-O3", "-shared"] + (["-static-libgcc"] if is_win else ["-fPIC"])
         cmd = [gcc, *flags, str(SRC), "-o", str(out)]
     elif clang:
         flags = ["-O3", "-shared"] + ([] if is_win else ["-fPIC"])

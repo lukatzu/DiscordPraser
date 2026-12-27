@@ -24,11 +24,15 @@ A fast, zero-dependency local web viewer for exploring and analyzing your Discor
 - **Timezone & Local Persistence**: Configurable display/stats timezone (defaults to your local system timezone), recent packages list, custom ignored words, and persisted DM merges stored locally in `.discordpraser_data/` (gitignored).
 - **More Tools**: Account details (`user.json`, connections, relationships), Ads & Quests, Support Tickets, and a Raw File Explorer.
 
-## Requirements
-
-- Python **3.10+** (no third-party packages required)
-
 ## How to Run
+
+### Option 1: Download Windows `.exe` (No Python Required)
+
+Download the latest `DiscordPraser.exe` from the **[Releases](https://github.com/lukatzu/DiscordPraser/releases)** page and double-click it. It starts a local server and opens automatically in your browser (saving your local settings and cache in a `.discordpraser_data` folder next to the `.exe`).
+
+> Note: Because the `.exe` is unsigned, Windows SmartScreen may prompt you on first launch — click **More info → Run anyway**.
+
+### Option 2: Run from Source (Python 3.10+, Zero Dependencies)
 
 Open a terminal in the `DiscordPraser` folder and run:
 
@@ -50,21 +54,44 @@ python server.py --host 127.0.0.1 --port 8765 --no-browser
 
 Your browser will open automatically at `http://127.0.0.1:8765`.
 
+## Building the `.exe` & Publishing Releases
+
+### Local Build
+
+```powershell
+pip install pyinstaller
+python build_exe.py
+```
+
+This compiles the optional native C telemetry accelerator (if a C compiler is available) and outputs a standalone `dist/DiscordPraser.exe`.
+
+### Automated GitHub Releases
+
+Push a version tag starting with `v` to trigger [release.yml](.github/workflows/release.yml), which compiles the native C accelerator, builds & smoke-tests `DiscordPraser.exe`, generates a SHA-256 checksum, and publishes a GitHub Release automatically:
+
+```powershell
+git tag v1.0.0
+git push origin v1.0.0
+```
+
 ## Project Structure
 
 ```text
 DiscordPraser/
-├── server.py             # Local HTTP server, REST API, GIF unfurler, and report exports
-├── parser.py             # ZIP/folder reader, message & stats engine, media indexer
-├── telemetry_accel.py    # Fast chunked telemetry scanner + ctypes loader for native C
-├── storage.py            # Atomic local JSON persistence & Activity disk cache (.discordpraser_data/)
+├── server.py                  # Local HTTP server, REST API, GIF unfurler, and report exports
+├── parser.py                  # ZIP/folder reader, message & stats engine, media indexer
+├── telemetry_accel.py         # Fast chunked telemetry scanner + ctypes loader for native C
+├── storage.py                 # Atomic local JSON persistence & disk caches (.discordpraser_data/)
+├── build_exe.py               # PyInstaller build script for standalone DiscordPraser.exe
 ├── native/
-│   ├── telemetry_fast.c  # Optional zero-dependency C11 telemetry scanner
-│   └── build.py          # Auto-detects gcc/clang/cl and builds telemetry_fast.dll/.so/.dylib
+│   ├── telemetry_fast.c       # Optional zero-dependency C11 telemetry scanner
+│   └── build.py               # Auto-detects gcc/clang/cl and builds telemetry_fast.dll/.so/.dylib
+├── .github/workflows/
+│   └── release.yml            # GitHub Actions workflow to build, test, and release Windows .exe
 ├── static/
-│   ├── index.html        # App shell and views
-│   ├── app.js            # Frontend state, charts, markdown renderer, and API bindings
-│   └── styles.css        # Dark Discord-inspired theme
+│   ├── index.html             # App shell and views
+│   ├── app.js                 # Frontend state, charts, markdown renderer, and API bindings
+│   └── styles.css             # Dark Discord-inspired theme
 └── README.md
 ```
 

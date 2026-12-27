@@ -2073,7 +2073,7 @@ class DiscordPackage:
 
     def compute_activity_insights(
         self,
-        max_lines_per_file: int = 350_000,
+        max_lines_per_file: int = 0,
         tz_spec: str | None = None,
     ) -> dict[str, Any]:
         """Stream Activity NDJSON logs into visual insights (uses native C if compiled, else fast byte scanner)."""

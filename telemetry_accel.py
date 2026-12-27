@@ -12,6 +12,7 @@ import ctypes
 import json
 import platform
 import re
+import sys
 import time
 from collections import Counter
 from datetime import date, datetime, timedelta, timezone
@@ -25,13 +26,25 @@ _NATIVE_LIB: ctypes.CDLL | None = None
 _NATIVE_CHECKED = False
 
 
-def _native_lib_path() -> Path:
+def _native_lib_candidates() -> list[Path]:
     sys_name = platform.system().lower()
     if sys_name == "windows":
-        return NATIVE_DIR / "telemetry_fast.dll"
-    if sys_name == "darwin":
-        return NATIVE_DIR / "telemetry_fast.dylib"
-    return NATIVE_DIR / "telemetry_fast.so"
+        fname = "telemetry_fast.dll"
+    elif sys_name == "darwin":
+        fname = "telemetry_fast.dylib"
+    else:
+        fname = "telemetry_fast.so"
+
+    candidates: list[Path] = []
+    meipass = getattr(sys, "_MEIPASS", None)
+    if meipass:
+        candidates.append(Path(meipass) / "native" / fname)
+    if getattr(sys, "frozen", False):
+        exe_dir = Path(sys.executable).resolve().parent
+        candidates.append(exe_dir / "native" / fname)
+        candidates.append(exe_dir / fname)
+    candidates.append(NATIVE_DIR / fname)
+    return candidates
 
 
 def get_native_lib() -> ctypes.CDLL | None:
@@ -39,8 +52,8 @@ def get_native_lib() -> ctypes.CDLL | None:
     if _NATIVE_CHECKED:
         return _NATIVE_LIB
     _NATIVE_CHECKED = True
-    lib_path = _native_lib_path()
-    if not lib_path.is_file():
+    lib_path = next((p for p in _native_lib_candidates() if p.is_file()), None)
+    if lib_path is None:
         return None
     try:
         lib = ctypes.CDLL(str(lib_path))
@@ -591,7 +604,7 @@ def compute_activity_insights_fast(
     source: Any,
     activity_files: list[dict[str, Any]],
     tz_spec: str = "local",
-    max_lines_per_file: int = 350_000,
+    max_lines_per_file: int = 0,
     force_python: bool = False,
 ) -> dict[str, Any]:
     t0 = time.perf_counter()

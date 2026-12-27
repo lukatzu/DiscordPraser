@@ -558,22 +558,75 @@ async function loadOverviewForYear(yearStr) {
   renderOverviewStats(st);
 }
 
+function niceYMax(maxVal) {
+  if (maxVal <= 4) return Math.max(4, Math.ceil(maxVal));
+  const rawStep = maxVal / 4;
+  const mag = Math.pow(10, Math.floor(Math.log10(rawStep)));
+  const norm = rawStep / mag;
+  let niceStep;
+  if (norm <= 1) niceStep = 1 * mag;
+  else if (norm <= 2) niceStep = 2 * mag;
+  else if (norm <= 2.5) niceStep = 2.5 * mag;
+  else if (norm <= 5) niceStep = 5 * mag;
+  else niceStep = 10 * mag;
+  return Math.ceil(maxVal / niceStep) * niceStep;
+}
+
+function fmtAxisTick(n) {
+  if (n >= 1_000_000) {
+    const v = n / 1_000_000;
+    return `${Number.isInteger(v) ? v : v.toFixed(1)}M`;
+  }
+  if (n >= 1_000) {
+    const v = n / 1_000;
+    return `${Number.isInteger(v) ? v : v.toFixed(1)}k`;
+  }
+  return String(Math.round(n));
+}
+
 function renderBarChart(container, items, labelFn, titleFn, emptyText = "No timestamped messages.") {
   if (!items || !items.length || items.every((x) => !x.value)) {
     container.innerHTML = `<div class="empty-state">${esc(emptyText)}</div>`;
     return;
   }
-  const maxVal = Math.max(1, ...items.map((x) => x.value));
-  container.innerHTML = items
-    .map((item) => {
-      const pct = Math.max(2, Math.round((item.value / maxVal) * 100));
+  const rawMax = Math.max(1, ...items.map((x) => x.value));
+  const yMax = niceYMax(rawMax);
+  const ticks = [yMax, yMax * 0.75, yMax * 0.5, yMax * 0.25, 0];
+
+  // Auto-thin dense x-axis labels (e.g. 50+ months) so they never overlap
+  const rawLabels = items.map((item, idx) => String(labelFn(item, idx) ?? ""));
+  const nonEmptyCount = rawLabels.filter(Boolean).length;
+  const maxVisibleLabels = 8;
+  const autoThin = items.length > 14 && nonEmptyCount > maxVisibleLabels;
+  const step = autoThin ? Math.ceil(items.length / maxVisibleLabels) : 1;
+  const denseCls = items.length > 30 ? " bar-cols-dense" : "";
+
+  const colsHtml = items
+    .map((item, idx) => {
+      const pct = item.value > 0 ? Math.max(2, (item.value / yMax) * 100) : 0;
+      const lbl = !autoThin || idx % step === 0 ? rawLabels[idx] : "";
       return `
         <div class="bar-col" title="${esc(titleFn(item))}">
-          <div class="bar-fill" style="height:${pct}%"></div>
-          <div class="bar-label">${esc(labelFn(item))}</div>
+          <div class="bar-track">
+            <div class="bar-fill${item.value === 0 ? " bar-fill-zero" : ""}" style="height:${pct.toFixed(2)}%"></div>
+          </div>
+          <div class="bar-label">${esc(lbl)}</div>
         </div>`;
     })
     .join("");
+
+  container.innerHTML = `
+    <div class="bar-chart-inner">
+      <div class="bar-yaxis">
+        ${ticks.map((t) => `<span>${esc(fmtAxisTick(t))}</span>`).join("")}
+      </div>
+      <div class="bar-plot">
+        <div class="bar-gridlines">
+          <span></span><span></span><span></span><span></span><span></span>
+        </div>
+        <div class="bar-cols${denseCls}">${colsHtml}</div>
+      </div>
+    </div>`;
 }
 
 function renderHeatmap(container, subtitleEl, heatmap) {
@@ -2018,11 +2071,11 @@ function setActivityMode(mode) {
   }
 }
 
-async function loadActivityInsights(fullScan = false) {
+async function loadActivityInsights() {
   const pane = $("#activity-insights-pane");
-  pane.innerHTML = `<div class="empty-state"><div class="spinner" style="margin:0 auto 12px;"></div>${fullScan ? "Scanning full Activity archive (this may take a moment)…" : "Analyzing Activity telemetry logs…"}</div>`;
+  pane.innerHTML = `<div class="empty-state"><div class="spinner" style="margin:0 auto 12px;"></div>Scanning full Activity archive (cached after first run)…</div>`;
   try {
-    const data = await api(`/api/activity/insights?full=${fullScan ? "1" : "0"}`);
+    const data = await api("/api/activity/insights");
     state.activityInsights = data;
     renderActivityInsights(pane, data);
   } catch (err) {
@@ -2054,11 +2107,13 @@ function renderActivityInsights(pane, data) {
   }
 
   const s = data.summary || {};
-  const engLabel = data.cached
-    ? "cached"
-    : `${data.engine === "native_c" ? "native C" : "fast Python"}${typeof data.elapsed_ms === "number" ? `, ${data.elapsed_ms} ms` : ""}`;
+  const timingText = data.cached
+    ? " · cached"
+    : typeof data.elapsed_ms === "number"
+      ? ` · ${(data.elapsed_ms / 1000).toFixed(1)}s`
+      : "";
   $("#activity-subtitle").textContent =
-    `Scanned ${fmtNum(data.total_events_scanned)} events across ${fmtNum(data.files_scanned)} log file${data.files_scanned === 1 ? "" : "s"}${data.truncated ? " (capped for speed)" : ""} · ${engLabel}.`;
+    `Scanned ${fmtNum(data.total_events_scanned)} events across ${fmtNum(data.files_scanned)} log file${data.files_scanned === 1 ? "" : "s"}${timingText}.`;
 
   const voiceSub = s.timed_voice_sessions
     ? `${fmtDuration(s.total_voice_seconds)} tracked · longest ${fmtDuration(s.longest_voice_seconds)}`
@@ -2072,13 +2127,6 @@ function renderActivityInsights(pane, data) {
     { label: "Reactions Added", value: fmtNum(s.reactions_added), sub: "Emoji reactions logged" },
     { label: "Servers Joined / Left", value: `${fmtNum(s.servers_joined)} / ${fmtNum(s.servers_left)}`, sub: "Guild membership events" },
   ];
-
-  const truncBanner = data.truncated
-    ? `<div class="tip-banner modal-row">
-        <span>Scanned the first ${fmtNum(data.max_lines_per_file)} lines per file for speed. Scan all lines to include the rest of the archive.</span>
-        <button id="btn-act-full-scan" class="btn btn-primary btn-sm" type="button">Scan full archive</button>
-      </div>`
-    : "";
 
   const reactedHtml = (data.top_reacted_emojis || []).length
     ? data.top_reacted_emojis
@@ -2100,7 +2148,6 @@ function renderActivityInsights(pane, data) {
     : '<span class="muted">No events.</span>';
 
   pane.innerHTML = `
-    ${truncBanner}
     <div class="stats-grid">
       ${cards
         .map(
@@ -2155,11 +2202,6 @@ function renderActivityInsights(pane, data) {
         <div class="pill-row">${eventsHtml}</div>
       </div>
     </div>`;
-
-  const fullBtn = pane.querySelector("#btn-act-full-scan");
-  if (fullBtn) {
-    fullBtn.addEventListener("click", () => loadActivityInsights(true));
-  }
 
   renderBarChart(
     pane.querySelector("#act-chart-monthly"),

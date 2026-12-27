@@ -16,6 +16,7 @@ import html
 import json
 import mimetypes
 import re
+import sys
 import threading
 import urllib.error
 import urllib.parse
@@ -34,8 +35,10 @@ from parser import (
 )
 from storage import LocalStore
 
-BASE_DIR = Path(__file__).resolve().parent
-STATIC_DIR = BASE_DIR / "static"
+IS_FROZEN = bool(getattr(sys, "frozen", False))
+BUNDLE_DIR = Path(getattr(sys, "_MEIPASS", Path(__file__).resolve().parent))
+BASE_DIR = Path(sys.executable).resolve().parent if IS_FROZEN else Path(__file__).resolve().parent
+STATIC_DIR = BUNDLE_DIR / "static"
 
 
 class AppState:
@@ -922,8 +925,7 @@ class RequestHandler(BaseHTTPRequestHandler):
                 return
 
             if path == "/api/activity/insights":
-                full = qget("full", "0") in ("1", "true", "yes")
-                max_lines = 0 if full else 350_000
+                max_lines = 0
                 tz = pkg.tz_spec
                 cache_key = f"{pkg.get_package_key()}_{pkg.get_activity_signature()}_{tz}_{max_lines}"
                 cached = STATE.store.load_activity_cache(cache_key)
@@ -989,10 +991,23 @@ def main() -> None:
             f"and {st['total_servers']:,} servers."
         )
 
-    server = ThreadingHTTPServer((args.host, args.port), RequestHandler)
-    url = f"http://{args.host}:{args.port}"
+    server: ThreadingHTTPServer | None = None
+    bound_port = args.port
+    port_candidates = [args.port] if args.port != 8765 else list(range(8765, 8781))
+    last_err: OSError | None = None
+    for candidate in port_candidates:
+        try:
+            server = ThreadingHTTPServer((args.host, candidate), RequestHandler)
+            bound_port = candidate
+            break
+        except OSError as exc:
+            last_err = exc
+    if server is None:
+        raise RuntimeError(f"Could not bind local server on {args.host}:{args.port} ({last_err})")
+
+    url = f"http://{args.host}:{bound_port}"
     print(f"Discord Data Package Explorer running at {url}")
-    print("Press Ctrl+C to stop.")
+    print("Close this window or press Ctrl+C to stop.")
 
     if not args.no_browser:
         threading.Timer(0.6, lambda: webbrowser.open(url)).start()
@@ -1008,4 +1023,13 @@ def main() -> None:
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except Exception as exc:
+        print(f"Error: {exc}")
+        if IS_FROZEN:
+            try:
+                input("Press Enter to exit...")
+            except EOFError:
+                pass
+        raise SystemExit(1)
